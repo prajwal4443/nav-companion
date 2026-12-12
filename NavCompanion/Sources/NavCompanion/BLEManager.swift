@@ -1,0 +1,370 @@
+import Foundation
+import Observation
+import CoreBluetooth
+
+/// BLE central that finds the ESP32 display and writes navigation packets to it.
+@MainActor
+@Observable
+final class BLEManager: NSObject {
+    static let serviceUUID = CBUUID(string: "12345678-1234-1234-1234-1234567890AB")
+    static let characteristicUUID = CBUUID(string: "87654321-4321-4321-4321-BA0987654321")
+    /// Map-pack chunks, phone → ESP32 (write without response). Optional: older firmware may not have it.
+    static let mapChunkCharacteristicUUID = CBUUID(string: "87654322-4321-4321-4321-BA0987654321")
+    /// Which map sections the ESP32 holds, ESP32 → phone (notify).
+    static let statusCharacteristicUUID = CBUUID(string: "87654323-4321-4321-4321-BA0987654321")
+    /// The phone's clock, phone → ESP32 once per connect, for the board's home screen. Optional: older firmware lacks it.
+    static let clockCharacteristicUUID = CBUUID(string: "87654324-4321-4321-4321-BA0987654321")
+    /// Notification apps, both ways: the phone writes the apps it blocks, the board notifies the apps it has seen
+    /// notifications from (newline-separated bundle identifiers). The board pairs with the phone to read iOS's
+    /// notifications, and iOS caches a paired board's characteristics: one paired before this existed needs
+    /// "Forget This Device" and pairing again.
+    static let notificationAppsCharacteristicUUID = CBUUID(string: "87654325-4321-4321-4321-BA0987654321")
+
+    enum LinkState: String {
+        case idle = "Idle"
+        case bluetoothOff = "Bluetooth off"
+        case unauthorized = "Bluetooth not allowed"
+        case unsupported = "BLE unsupported"
+        case scanning = "Scanning for ESP32…"
+        case connecting = "Connecting…"
+        case discovering = "Discovering service…"
+        case ready = "Connected"
+        case reconnecting = "Reconnecting…"
+    }
+
+    private(set) var linkState: LinkState = .idle
+    private(set) var peripheralName: String?
+    private(set) var lastSentByteCount = 0
+    private(set) var sentPacketsPerSecond = 0.0
+    private(set) var maxWithoutResponseLength: Int?
+    private(set) var lastWriteType: String?
+    private(set) var droppedPacketCount = 0
+    private(set) var lastError: String?
+    /// Latest map status the board notified (nil until it sends one, and after a disconnect).
+    private(set) var latestStatus: ESP32Status?
+    /// Apps the board has reported notifications from, kept across launches (bundle identifiers, sorted).
+    private(set) var knownNotificationApps: [String] = UserDefaults.standard.stringArray(forKey: "boardNotificationKnownApps") ?? []
+    /// The rider's choice per app (true = show on the board); apps without one follow `isUnlistedAppAllowed`.
+    private(set) var notificationAppChoices: [String: Bool] =
+        UserDefaults.standard.dictionary(forKey: "boardNotificationAppChoices") as? [String: Bool] ?? [:]
+    /// Off: the board shows no notifications at all, calls included.
+    private(set) var areBoardNotificationsEnabled = UserDefaults.standard.object(forKey: "boardNotificationsEnabled") as? Bool ?? true
+    /// Whether apps the rider has not switched either way show on the board.
+    private(set) var isUnlistedAppAllowed = UserDefaults.standard.object(forKey: "boardNotificationUnlistedAllowed") as? Bool ?? true
+    /// False while connected to a board whose characteristics iOS cached before the notification-apps one existed.
+    private(set) var hasNotificationAppsChannel = false
+    /// Called when iOS has room again for a write without response (after `isReadyForMapChunk` was false).
+    @ObservationIgnored var onReadyForMapChunk: (() -> Void)?
+
+    private var centralManager: CBCentralManager?
+    private var targetPeripheral: CBPeripheral?
+    private var writeCharacteristic: CBCharacteristic?
+    private var mapChunkCharacteristic: CBCharacteristic?
+    private var notificationAppsCharacteristic: CBCharacteristic?
+    private var sendRateMeter = RateMeter()
+
+    /// Creates the central manager (this is when iOS asks for Bluetooth permission).
+    func activate() {
+        guard centralManager == nil else { return }
+        centralManager = CBCentralManager(delegate: self, queue: nil)
+    }
+
+    /// Writes one packet. Without-response when it fits the negotiated MTU, otherwise with-response (long write).
+    func sendPacket(_ packet: Data) {
+        guard linkState == .ready, let peripheral = targetPeripheral, let characteristic = writeCharacteristic else { return }
+        let withoutResponseLimit = peripheral.maximumWriteValueLength(for: .withoutResponse)
+        maxWithoutResponseLength = withoutResponseLimit
+
+        let writeType: CBCharacteristicWriteType
+        if characteristic.properties.contains(.writeWithoutResponse), packet.count <= withoutResponseLimit {
+            guard peripheral.canSendWriteWithoutResponse else {
+                droppedPacketCount += 1
+                return
+            }
+            writeType = .withoutResponse
+        } else if characteristic.properties.contains(.write) {
+            writeType = .withResponse
+        } else {
+            droppedPacketCount += 1
+            lastError = "Packet \(packet.count) B exceeds MTU (\(withoutResponseLimit) B) and characteristic has no write-with-response"
+            return
+        }
+
+        peripheral.writeValue(packet, for: characteristic, type: writeType)
+        lastWriteType = writeType == .withoutResponse ? "without response" : "with response"
+        lastSentByteCount = packet.count
+        let now = Date()
+        sendRateMeter.recordEvent(at: now)
+        sentPacketsPerSecond = sendRateMeter.calculateRate(now: now)
+    }
+
+    /// True when the connected board can receive map chunks.
+    var isMapChannelReady: Bool {
+        linkState == .ready && mapChunkCharacteristic != nil
+    }
+
+    /// True when a map chunk written now would be accepted by iOS rather than dropped.
+    var isReadyForMapChunk: Bool {
+        isMapChannelReady && targetPeripheral?.canSendWriteWithoutResponse == true
+    }
+
+    /// Writes one map chunk without response. Returns false when it could not be sent right now
+    /// (not connected, no map channel, or the radio's send buffer is full); the transfer re-sends later.
+    func sendMapChunk(_ chunk: Data) -> Bool {
+        guard isMapChannelReady, let peripheral = targetPeripheral, let characteristic = mapChunkCharacteristic,
+              peripheral.canSendWriteWithoutResponse else { return false }
+        let withoutResponseLimit = peripheral.maximumWriteValueLength(for: .withoutResponse)
+        guard chunk.count <= withoutResponseLimit else {
+            // The firmware must negotiate an MTU of at least 185 so a 180-byte chunk fits.
+            lastError = "Map chunk \(chunk.count) B exceeds MTU (\(withoutResponseLimit) B); raise the ESP32 MTU"
+            return false
+        }
+        peripheral.writeValue(chunk, for: characteristic, type: .withoutResponse)
+        return true
+    }
+
+    func isNotificationAppAllowed(_ bundleIdentifier: String) -> Bool {
+        notificationAppChoices[bundleIdentifier] ?? isUnlistedAppAllowed
+    }
+
+    /// Shows or hides an app's notifications on the board, and tells a connected board at once.
+    func setNotificationApp(_ bundleIdentifier: String, isAllowed: Bool) {
+        notificationAppChoices[bundleIdentifier] = isAllowed
+        UserDefaults.standard.set(notificationAppChoices, forKey: "boardNotificationAppChoices")
+        sendNotificationAppRules()
+    }
+
+    func setBoardNotificationsEnabled(_ isEnabled: Bool) {
+        areBoardNotificationsEnabled = isEnabled
+        UserDefaults.standard.set(isEnabled, forKey: "boardNotificationsEnabled")
+        sendNotificationAppRules()
+    }
+
+    /// Switches every app in `bundleIdentifiers`, and apps not listed yet, the same way.
+    func setAllNotificationApps(_ bundleIdentifiers: [String], isAllowed: Bool) {
+        for bundleIdentifier in bundleIdentifiers {
+            notificationAppChoices[bundleIdentifier] = isAllowed
+        }
+        UserDefaults.standard.set(notificationAppChoices, forKey: "boardNotificationAppChoices")
+        setUnlistedAppsAllowed(isAllowed)
+    }
+
+    func setUnlistedAppsAllowed(_ isAllowed: Bool) {
+        isUnlistedAppAllowed = isAllowed
+        UserDefaults.standard.set(isAllowed, forKey: "boardNotificationUnlistedAllowed")
+        sendNotificationAppRules()
+    }
+
+    /// Board rules, newline-separated: "OFF" for no notifications at all; else the apps switched off; or, when
+    /// unlisted apps are hidden, "ALLOW" and then the apps switched on (calls show in both).
+    private func sendNotificationAppRules() {
+        guard let peripheral = targetPeripheral, let characteristic = notificationAppsCharacteristic else { return }
+        let ruleLines: [String]
+        if !areBoardNotificationsEnabled {
+            ruleLines = ["OFF"]
+        } else if isUnlistedAppAllowed {
+            ruleLines = notificationAppChoices.filter { !$0.value }.keys.sorted()
+        } else {
+            ruleLines = ["ALLOW"] + notificationAppChoices.filter { $0.value }.keys.sorted()
+        }
+        let rules = Data(ruleLines.joined(separator: "\n").utf8)
+        if rules.count > 512 {
+            lastError = "Too many app choices for the board (\(rules.count) of 512 bytes); some are left out"
+        }
+        peripheral.writeValue(rules.prefix(512), for: characteristic, type: .withResponse)
+    }
+
+    private func recordNotificationApps(_ listBytes: Data) {
+        let reportedApps = String(decoding: listBytes, as: UTF8.self).split(separator: "\n").map(String.init)
+        let mergedApps = Set(knownNotificationApps).union(reportedApps).sorted()
+        guard mergedApps != knownNotificationApps else { return }
+        knownNotificationApps = mergedApps
+        UserDefaults.standard.set(mergedApps, forKey: "boardNotificationKnownApps")
+    }
+
+    private func forgetCharacteristics() {
+        writeCharacteristic = nil
+        mapChunkCharacteristic = nil
+        notificationAppsCharacteristic = nil
+        hasNotificationAppsChannel = false
+        latestStatus = nil
+    }
+
+    private func startScanning() {
+        guard let centralManager, centralManager.state == .poweredOn else { return }
+        linkState = .scanning
+        centralManager.scanForPeripherals(withServices: [Self.serviceUUID])
+    }
+
+    private func connectPeripheral(_ peripheral: CBPeripheral) {
+        centralManager?.stopScan()
+        targetPeripheral = peripheral
+        peripheralName = peripheral.name
+        peripheral.delegate = self
+        linkState = .connecting
+        centralManager?.connect(peripheral)
+    }
+
+    /// Drops a peripheral that turned out not to be our display and goes back to scanning.
+    private func abandonPeripheral(_ peripheral: CBPeripheral, reason: String) {
+        lastError = reason
+        targetPeripheral = nil
+        forgetCharacteristics()
+        centralManager?.cancelPeripheralConnection(peripheral)
+        startScanning()
+    }
+
+    private func handleStateChange(_ state: CBManagerState) {
+        switch state {
+        case .poweredOn:
+            let alreadyConnected = centralManager?.retrieveConnectedPeripherals(withServices: [Self.serviceUUID]) ?? []
+            if let peripheral = alreadyConnected.first {
+                connectPeripheral(peripheral)
+            } else {
+                startScanning()
+            }
+        case .poweredOff:
+            forgetCharacteristics()
+            linkState = .bluetoothOff
+        case .unauthorized:
+            linkState = .unauthorized
+        case .unsupported:
+            linkState = .unsupported
+        default:
+            linkState = .idle
+        }
+    }
+
+    private func handleDisconnect(_ peripheral: CBPeripheral, error: Error?) {
+        forgetCharacteristics()
+        guard peripheral.identifier == targetPeripheral?.identifier else { return }
+        if let error {
+            lastError = "Disconnected: \(error.localizedDescription)"
+        }
+        // A pending connect never times out, so the ESP32 reconnects automatically when it is back in range.
+        linkState = .reconnecting
+        centralManager?.connect(peripheral)
+    }
+
+    private func handleServicesDiscovered(_ peripheral: CBPeripheral, error: Error?) {
+        if let error {
+            abandonPeripheral(peripheral, reason: "Service discovery failed: \(error.localizedDescription)")
+            return
+        }
+        guard let service = peripheral.services?.first(where: { $0.uuid == Self.serviceUUID }) else {
+            abandonPeripheral(peripheral, reason: "Navigation service not found on \(peripheral.name ?? "device")")
+            return
+        }
+        peripheral.discoverCharacteristics(
+            [Self.characteristicUUID, Self.mapChunkCharacteristicUUID, Self.statusCharacteristicUUID,
+             Self.clockCharacteristicUUID, Self.notificationAppsCharacteristicUUID],
+            for: service
+        )
+    }
+
+    private func handleCharacteristicsDiscovered(_ peripheral: CBPeripheral, service: CBService, error: Error?) {
+        if let error {
+            abandonPeripheral(peripheral, reason: "Characteristic discovery failed: \(error.localizedDescription)")
+            return
+        }
+        guard let characteristic = service.characteristics?.first(where: { $0.uuid == Self.characteristicUUID }) else {
+            abandonPeripheral(peripheral, reason: "Navigation characteristic not found")
+            return
+        }
+        writeCharacteristic = characteristic
+        mapChunkCharacteristic = service.characteristics?.first { $0.uuid == Self.mapChunkCharacteristicUUID }
+        if let statusCharacteristic = service.characteristics?.first(where: { $0.uuid == Self.statusCharacteristicUUID }) {
+            peripheral.setNotifyValue(true, for: statusCharacteristic)
+        }
+        if let clockCharacteristic = service.characteristics?.first(where: { $0.uuid == Self.clockCharacteristicUUID }) {
+            peripheral.writeValue(Self.encodeClock(now: Date()), for: clockCharacteristic, type: .withResponse)
+        }
+        notificationAppsCharacteristic = service.characteristics?.first { $0.uuid == Self.notificationAppsCharacteristicUUID }
+        hasNotificationAppsChannel = notificationAppsCharacteristic != nil
+        if let notificationAppsCharacteristic {
+            peripheral.setNotifyValue(true, for: notificationAppsCharacteristic)
+            peripheral.readValue(for: notificationAppsCharacteristic)
+            sendNotificationAppRules()
+        }
+        maxWithoutResponseLength = peripheral.maximumWriteValueLength(for: .withoutResponse)
+        lastError = nil
+        linkState = .ready
+    }
+
+    /// Board clock layout, little-endian: unix seconds i64, UTC offset seconds i32, uses 24-hour clock u8.
+    static func encodeClock(now: Date) -> Data {
+        var encoded = Data()
+        withUnsafeBytes(of: Int64(now.timeIntervalSince1970.rounded()).littleEndian) { encoded.append(contentsOf: $0) }
+        withUnsafeBytes(of: Int32(TimeZone.current.secondsFromGMT(for: now)).littleEndian) { encoded.append(contentsOf: $0) }
+        let hourFormat = DateFormatter.dateFormat(fromTemplate: "j", options: 0, locale: .current) ?? "HH"
+        encoded.append(hourFormat.contains("a") ? 0 : 1)
+        return encoded
+    }
+}
+
+// Created with queue: nil, so all central and peripheral callbacks arrive on the main queue.
+extension BLEManager: @preconcurrency CBCentralManagerDelegate {
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        let state = central.state
+        handleStateChange(state)
+    }
+
+    func centralManager(
+        _ central: CBCentralManager,
+        didDiscover peripheral: CBPeripheral,
+        advertisementData: [String: Any],
+        rssi RSSI: NSNumber
+    ) {
+        guard targetPeripheral == nil else { return }
+        connectPeripheral(peripheral)
+    }
+
+    func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        peripheralName = peripheral.name
+        linkState = .discovering
+        peripheral.discoverServices([Self.serviceUUID])
+    }
+
+    func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        let message = error?.localizedDescription ?? "unknown error"
+        lastError = "Connect failed: \(message)"
+        targetPeripheral = nil
+        startScanning()
+    }
+
+    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        handleDisconnect(peripheral, error: error)
+    }
+}
+
+extension BLEManager: @preconcurrency CBPeripheralDelegate {
+    func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        handleServicesDiscovered(peripheral, error: error)
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        handleCharacteristicsDiscovered(peripheral, service: service, error: error)
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        if characteristic.uuid == Self.notificationAppsCharacteristicUUID, error == nil, let listBytes = characteristic.value {
+            recordNotificationApps(listBytes)
+            return
+        }
+        guard characteristic.uuid == Self.statusCharacteristicUUID, error == nil, let statusBytes = characteristic.value else { return }
+        // A malformed status is ignored; the previous one stays until a valid one arrives.
+        if let status = ESP32Status.decodeStatus(statusBytes) {
+            latestStatus = status
+        }
+    }
+
+    func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        onReadyForMapChunk?()
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard let error else { return }
+        let message = error.localizedDescription
+        lastError = "Write failed: \(message)"
+    }
+}

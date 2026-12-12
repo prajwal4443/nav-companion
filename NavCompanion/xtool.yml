@@ -1,0 +1,8 @@
+version: 1
+bundleID: com.example.NavCompanion
+infoPath: Info.plist
+product: NavCompanion
+extensions:
+  - product: NavShare
+    infoPath: NavShare-Info.plist
+iconPath: Resources/AppIcon.png

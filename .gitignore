@@ -1,0 +1,16 @@
+# Only the nav project is tracked: toolchains, the upstream xtool clone and other experiments in this folder stay local.
+/*
+!/.gitignore
+!/README.md
+!/NavCompanion/
+!/NavFirmware/
+!/bin/
+/bin/*
+!/bin/install-ios-wifi.sh
+!/bin/enable_wifi_lockdown.py
+
+# Machine-specific or downloaded
+/NavCompanion/.bsp/
+/NavFirmware/arduino-user/
+/NavFirmware/build/
+__pycache__/

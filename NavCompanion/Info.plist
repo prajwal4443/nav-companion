@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSLocationWhenInUseUsageDescription</key>
+    <string>NavCompanion uses your location to calculate routes and guide you turn by turn.</string>
+    <key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+    <string>NavCompanion keeps guiding you and streaming to your ESP32 display while the iPhone is locked.</string>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>NavCompanion streams navigation data to your ESP32 display over Bluetooth.</string>
+    <!-- navcompanion://share?text=... : how the share extension hands a shared Maps place to the app. -->
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>com.example.NavCompanion.share</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>navcompanion</string>
+            </array>
+        </dict>
+    </array>
+    <key>UIBackgroundModes</key>
+    <array>
+        <string>location</string>
+        <string>bluetooth-central</string>
+        <string>audio</string>
+    </array>
+</dict>
+</plist>
