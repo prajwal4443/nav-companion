@@ -1614,10 +1614,13 @@ DrawList buildPhoneStatusRow(const PhoneStatus &status, const DisplayProfile &pr
     if (status.network == PhoneStatus::Network::WIFI) {
         commands.push_back(makeLeftAlignedText("Wi-Fi", 6 * scale, rowY, profile.width / 2, 7 * scale, ESP32Palette::LIGHT_GREY));
     } else if (status.network != PhoneStatus::Network::UNKNOWN) {
-        // Signal bars and the network's generation; both grey while the phone has no mobile data.
-        int color = status.network == PhoneStatus::Network::CELLULAR ? ESP32Palette::WHITE : ESP32Palette::GREY;
-        appendSignalBars(commands, 6 * scale, rowY + 4 * scale, scale, color);
-        commands.push_back(makeLeftAlignedText(status.formatRadio(), 19 * scale, rowY, profile.width / 3, 7 * scale, color));
+        // White bars and the network's generation with mobile data; only grey bars without it (calls still work).
+        bool hasData = status.network == PhoneStatus::Network::CELLULAR;
+        appendSignalBars(commands, 6 * scale, rowY + 4 * scale, scale, hasData ? ESP32Palette::WHITE : ESP32Palette::GREY);
+        if (hasData) {
+            commands.push_back(makeLeftAlignedText(status.formatRadio(), 19 * scale, rowY, profile.width / 3, 7 * scale,
+                                                   ESP32Palette::WHITE));
+        }
     }
     std::string battery = formatBatteryText(status);
     if (battery.empty()) return commands;
