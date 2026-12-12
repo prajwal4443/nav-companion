@@ -72,7 +72,8 @@ FlashSectionStorage sectionStorage;
 BleLink bleLink;
 TouchInput touchInput;
 FirmwareUpdater firmwareUpdater;
-// Settings kept across restarts: the rider's 12/24-hour clock ("clock24"), for the time the board reads itself, and
+// Settings kept across restarts: the rider's 12/24-hour clock ("clock24"), for the time the board reads itself, the
+// backlight schedule set in the app ("backlight", a BRIGHTNESS message), and
 // how often a new firmware has started without a phone connecting ("pendingBoots", -1 once confirmed).
 Preferences savedSettings;
 uint32_t updateFinishedAtMillis = 0;
@@ -147,6 +148,24 @@ void reportFirmwareStatus() {
     }
 }
 
+board::BacklightSchedule backlightSchedule;
+
+// Sets the backlight to the schedule's level for now; cheap when nothing changed, so called every loop.
+void updateBacklight() {
+    static int shownPercent = -1;
+    int percent = backlightSchedule.calculatePercent(core->calculateLocalTime(readClockSeconds()));
+    if (percent == shownPercent) return;
+    shownPercent = percent;
+    display.setBrightness(static_cast<uint8_t>(percent * 255 / 100));
+}
+
+// The schedule saved by the last BRIGHTNESS message, or full brightness all the time.
+void loadBacklightSchedule() {
+    uint8_t savedMessage[board::BacklightSchedule::ENCODED_BYTES];
+    size_t savedLength = savedSettings.getBytes("backlight", savedMessage, sizeof(savedMessage));
+    if (auto schedule = board::BacklightSchedule::decodeSchedule(savedMessage, savedLength)) backlightSchedule = *schedule;
+}
+
 void receiveControlMessages() {
     IncomingControl controlMessage;
     while (bleLink.takeControlMessage(controlMessage)) {
@@ -154,6 +173,12 @@ void receiveControlMessages() {
         if (kind == board::BoardControl::PHONE_STATUS) {
             if (auto status = board::PhoneStatus::decodePhoneStatus(controlMessage.bytes, controlMessage.length)) {
                 core->phoneStatus = status;
+            }
+        } else if (kind == board::BoardControl::BRIGHTNESS) {
+            auto schedule = board::BacklightSchedule::decodeSchedule(controlMessage.bytes, controlMessage.length);
+            if (schedule) {
+                backlightSchedule = *schedule;
+                savedSettings.putBytes("backlight", controlMessage.bytes, controlMessage.length);
             }
         } else if (kind == board::BoardControl::FIRMWARE_BEGIN) {
             firmwareUpdater.beginUpdate(controlMessage.bytes, controlMessage.length, core->isNavigating(readClockSeconds()));
@@ -602,7 +627,8 @@ void setup() {
     rollBackUnconfirmedFirmware();
     display.init();
     display.setRotation(0);
-    display.setBrightness(255);
+    loadBacklightSchedule();
+    display.setBrightness(static_cast<uint8_t>(backlightSchedule.dayPercent * 255 / 100));
     display.fillScreen(TFT_BLACK);
 
     if (!sectionStorage.mountAndClear()) {
@@ -655,6 +681,7 @@ void loop() {
         return;
     }
     receiveSerialCommands();
+    updateBacklight();
     static board::DrawList drawingCommands;
     if (takeReadyFrame(drawingCommands)) {
         drawFrame(drawingCommands);

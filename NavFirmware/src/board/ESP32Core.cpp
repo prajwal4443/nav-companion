@@ -108,6 +108,24 @@ std::optional<PhoneStatus> PhoneStatus::decodePhoneStatus(const uint8_t *bytes, 
     return status;
 }
 
+std::optional<BacklightSchedule> BacklightSchedule::decodeSchedule(const uint8_t *bytes, size_t length) {
+    if (length != ENCODED_BYTES || bytes[0] != BoardControl::BRIGHTNESS) return std::nullopt;
+    BacklightSchedule schedule;
+    schedule.dayPercent = std::max(MIN_PERCENT, std::min<int>(bytes[1], 100));
+    schedule.nightPercent = bytes[2] == 0 ? 0 : std::max(MIN_PERCENT, std::min<int>(bytes[2], 100));
+    schedule.sunriseMinute = bytes[3] | bytes[4] << 8;
+    schedule.sunsetMinute = bytes[5] | bytes[6] << 8;
+    if (schedule.sunriseMinute >= 1440 || schedule.sunsetMinute >= 1440) return std::nullopt;
+    return schedule;
+}
+
+int BacklightSchedule::calculatePercent(const std::optional<LocalTime> &localTime) const {
+    if (nightPercent == 0 || !localTime) return dayPercent;
+    int minuteOfDay = localTime->hour * 60 + localTime->minute;
+    bool isDay = minuteOfDay >= sunriseMinute && minuteOfDay < sunsetMinute;
+    return isDay ? dayPercent : nightPercent;
+}
+
 std::string PhoneStatus::formatRadio() const {
     static const char *const RADIO_NAMES[] = {"", "", "2G", "3G", "LTE", "5G"};
     return radio < 6 ? RADIO_NAMES[radio] : "";

@@ -63,12 +63,36 @@ struct SettingsSheet: View {
             if let peripheralName = ble.peripheralName {
                 LabeledContent("Device", value: peripheralName)
             }
+            LabeledContent(ble.isNightDimmingEnabled ? "Day brightness" : "Brightness", value: "\(ble.boardBrightnessPercent)%")
+            brightnessSlider(get: { ble.boardBrightnessPercent }, set: ble.setBoardBrightness)
+            Toggle("Dim at night", isOn: Binding(get: { ble.isNightDimmingEnabled }, set: ble.setNightDimmingEnabled))
+            if ble.isNightDimmingEnabled {
+                LabeledContent("Night brightness", value: "\(ble.boardNightBrightnessPercent)%")
+                brightnessSlider(get: { ble.boardNightBrightnessPercent }, set: ble.setBoardNightBrightness)
+                if let sunTimes = ble.sentSunTimes {
+                    Text("Night from \(SunTimes.formatMinute(sunTimes.sunsetMinute)) to \(SunTimes.formatMinute(sunTimes.sunriseMinute)) (sunset and sunrise here). The board switches by itself.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                } else {
+                    Text("Night from 18:30 to 06:00 until the phone has a location.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            }
             if let bleError = ble.lastError {
                 Text(bleError).foregroundStyle(.red).font(.footnote)
             }
             if let frameError = session.frameError {
                 Text(frameError).foregroundStyle(.red).font(.footnote)
             }
+        }
+    }
+
+    private func brightnessSlider(get: @escaping () -> Int, set: @escaping (Int) -> Void) -> some View {
+        Slider(value: Binding(get: { Double(get()) }, set: { set(Int($0)) }), in: 10...100, step: 5) {
+            Text("Brightness")
+        } minimumValueLabel: {
+            Image(systemName: "sun.min")
+        } maximumValueLabel: {
+            Image(systemName: "sun.max.fill")
         }
     }
 

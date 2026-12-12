@@ -7,6 +7,9 @@ import UIKit
 /// board::BoardControl.
 enum BoardControl {
     static let phoneStatus: UInt8 = 0x01
+    /// Day percent u8, night percent u8 (0 = no night dimming), sunrise and sunset as local minutes u16 little-endian.
+    /// The board raises levels below 10%.
+    static let brightness: UInt8 = 0x02
     /// Image size u32 little-endian, then its MD5 as 32 lowercase hex characters.
     static let firmwareBegin: UInt8 = 0x10
     static let firmwareAbort: UInt8 = 0x12

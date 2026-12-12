@@ -81,11 +81,14 @@ struct PhoneClock {
     static std::optional<int32_t> decodeUtcOffset(const uint8_t *bytes, size_t length);
 };
 
-// Messages on the board-control characteristic; the first byte says which. Phone -> board: PHONE_STATUS,
+// Messages on the board-control characteristic; the first byte says which. Phone -> board: PHONE_STATUS, BRIGHTNESS,
 // FIRMWARE_BEGIN and FIRMWARE_ABORT (the image itself goes on the firmware-data characteristic, and the board finishes
 // on its own at the last byte). Board -> phone (read, notify): BOARD_INFO and FIRMWARE_STATUS.
 namespace BoardControl {
 constexpr uint8_t PHONE_STATUS = 0x01;
+// The backlight (board::BacklightSchedule): day percent u8, night percent u8 (0 = no night dimming), sunrise and
+// sunset as local minutes of the day, u16 little-endian each.
+constexpr uint8_t BRIGHTNESS = 0x02;
 // size u32, then the image's MD5 as 32 lowercase hex characters.
 constexpr uint8_t FIRMWARE_BEGIN = 0x10;
 constexpr uint8_t FIRMWARE_ABORT = 0x12;
@@ -127,6 +130,24 @@ struct LocalTime {
     int weekday = 0;  // 0 = Sunday
     int day = 1;      // 1...31
     int month = 0;    // 0 = January
+};
+
+// The backlight levels the rider set in the app. With night dimming on, the board switches between the two by itself
+// at the sunrise and sunset the app worked out from the phone's location (a few minutes off after weeks without the
+// app is fine).
+struct BacklightSchedule {
+    // Lower levels are raised: the panel flickers near off.
+    static constexpr int MIN_PERCENT = 10;
+    static constexpr size_t ENCODED_BYTES = 7;
+    int dayPercent = 100;
+    int nightPercent = 0;  // 0: the day level all the time
+    int sunriseMinute = 6 * 60;
+    int sunsetMinute = 18 * 60 + 30;
+
+    // From a BRIGHTNESS message; nullopt when its length or values are wrong.
+    static std::optional<BacklightSchedule> decodeSchedule(const uint8_t *bytes, size_t length);
+    // The level for `localTime`; the day level while the board has no time yet.
+    int calculatePercent(const std::optional<LocalTime> &localTime) const;
 };
 
 // Rider position in the local frame (metres east / north) of one map section, as drawn by the ESP32.

@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import CoreBluetooth
+import CoreLocation
 
 /// BLE central that finds the ESP32 display and writes navigation packets to it.
 @MainActor
@@ -56,6 +57,15 @@ final class BLEManager: NSObject {
     private(set) var areBoardNotificationsEnabled = UserDefaults.standard.object(forKey: "boardNotificationsEnabled") as? Bool ?? true
     /// Whether apps the rider has not switched either way show on the board.
     private(set) var isUnlistedAppAllowed = UserDefaults.standard.object(forKey: "boardNotificationUnlistedAllowed") as? Bool ?? true
+    /// The board's backlight in percent (by day, when night dimming is on), kept across launches and sent on every connect.
+    private(set) var boardBrightnessPercent = UserDefaults.standard.object(forKey: "boardBrightnessPercent") as? Int ?? 100
+    /// Whether the board dims itself between sunset and sunrise, and to what level.
+    private(set) var isNightDimmingEnabled = UserDefaults.standard.bool(forKey: "boardNightDimmingEnabled")
+    private(set) var boardNightBrightnessPercent = UserDefaults.standard.object(forKey: "boardNightBrightnessPercent") as? Int ?? 30
+    /// Today's sun times sent with the last schedule; nil until the phone has had a location fix.
+    private(set) var sentSunTimes: SunTimes?
+    /// Only read for its last known location (the app already has permission for navigation).
+    private let lastLocationReader = CLLocationManager()
     /// False while connected to a board whose characteristics iOS cached before the notification-apps one existed.
     private(set) var hasNotificationAppsChannel = false
     /// Called when iOS has room again for a write without response (after `isReadyForMapChunk` was false).
@@ -175,6 +185,41 @@ final class BLEManager: NSObject {
         areBoardNotificationsEnabled = isEnabled
         UserDefaults.standard.set(isEnabled, forKey: "boardNotificationsEnabled")
         sendNotificationAppRules()
+    }
+
+    func setBoardBrightness(_ percent: Int) {
+        guard percent != boardBrightnessPercent else { return }
+        boardBrightnessPercent = percent
+        UserDefaults.standard.set(percent, forKey: "boardBrightnessPercent")
+        sendBacklightSchedule()
+    }
+
+    func setNightDimmingEnabled(_ isEnabled: Bool) {
+        isNightDimmingEnabled = isEnabled
+        UserDefaults.standard.set(isEnabled, forKey: "boardNightDimmingEnabled")
+        sendBacklightSchedule()
+    }
+
+    func setBoardNightBrightness(_ percent: Int) {
+        guard percent != boardNightBrightnessPercent else { return }
+        boardNightBrightnessPercent = percent
+        UserDefaults.standard.set(percent, forKey: "boardNightBrightnessPercent")
+        sendBacklightSchedule()
+    }
+
+    /// The board switches between the day and night levels by itself at today's sunrise and sunset here. Without a
+    /// location yet it gets 06:00 and 18:30; the next connect after a fix corrects them.
+    private func sendBacklightSchedule() {
+        if let coordinate = lastLocationReader.location?.coordinate {
+            sentSunTimes = SunTimes.calculateSunTimes(on: Date(), latitude: coordinate.latitude, longitude: coordinate.longitude)
+        }
+        let sunTimes = sentSunTimes ?? SunTimes(sunriseMinute: 6 * 60, sunsetMinute: 18 * 60 + 30)
+        var message = Data([BoardControl.brightness, UInt8(boardBrightnessPercent),
+                            UInt8(isNightDimmingEnabled ? boardNightBrightnessPercent : 0)])
+        for minute in [sunTimes.sunriseMinute, sunTimes.sunsetMinute] {
+            message.append(contentsOf: [UInt8(minute & 0xFF), UInt8(minute >> 8)])
+        }
+        sendControlMessage(message)
     }
 
     /// Switches every app in `bundleIdentifiers`, and apps not listed yet, the same way.
@@ -346,7 +391,10 @@ final class BLEManager: NSObject {
         maxWithoutResponseLength = peripheral.maximumWriteValueLength(for: .withoutResponse)
         lastError = nil
         linkState = .ready
-        if controlCharacteristic != nil { onControlChannelReady?() }
+        if controlCharacteristic != nil {
+            sendBacklightSchedule()
+            onControlChannelReady?()
+        }
     }
 
     /// Board clock layout, little-endian: unix seconds i64, UTC offset seconds i32, uses 24-hour clock u8.
