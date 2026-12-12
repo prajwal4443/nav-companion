@@ -16,6 +16,10 @@ final class NavigationSession {
 
     let locationAndSim = LocationAndSimManager()
     let bleManager = BLEManager()
+    /// Installs the firmware this app carries on the board (Settings > Board firmware).
+    let firmwareUpdater: BoardFirmwareUpdater
+    /// Sends the phone's battery and network to the board.
+    let phoneStatusReporter: PhoneStatusReporter
     let roadFetcher = NearbyRoadFetcher()
     let spokenGuidance = SpokenGuidance()
     /// Receives every byte the real board receives and draws the virtual ESP32 screen.
@@ -50,6 +54,11 @@ final class NavigationSession {
     private var lastSnapSegment: Int?
     private var tickTask: Task<Void, Never>?
     private var mapPackTask: Task<Void, Never>?
+
+    init() {
+        firmwareUpdater = BoardFirmwareUpdater(bleManager: bleManager)
+        phoneStatusReporter = PhoneStatusReporter(bleManager: bleManager)
+    }
 
     func loadRoute(_ route: RoutePath, expectedTravelTime: TimeInterval) {
         routePath = route

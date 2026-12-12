@@ -14,6 +14,11 @@ if [ -z "$IPHONE_UDID" ]; then
 fi
 NETMUXD_ADDRESS="127.0.0.1:27015"
 
+# The app carries the board's firmware (Settings > Board firmware): build it first so the two match.
+if [[ "$(basename "$PROJECT_DIR")" == "NavCompanion" && -x "$XTOOL_ROOT/NavFirmware/build.sh" ]]; then
+    "$XTOOL_ROOT/NavFirmware/build.sh" >/dev/null
+fi
+
 "$XTOOL_ROOT/bin/netmuxd" --disable-unix --host 127.0.0.1 -p 27015 --disable-usb \
     --plist-storage /var/lib/lockdown >/dev/null 2>&1 &
 NETMUXD_PID=$!

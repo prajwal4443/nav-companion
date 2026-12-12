@@ -19,14 +19,17 @@
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 #include <esp_heap_caps.h>
+#include <esp_ota_ops.h>
 
 #include <NimBLEDevice.h>
+#include <Preferences.h>
 
 #include <cstring>
 
 #include "src/board/ESP32Core.h"
 #include "src/board/ESP32Renderer.h"
 #include "src/firmware/BleLink.h"
+#include "src/firmware/FirmwareUpdater.h"
 #include "src/firmware/FlashSectionStorage.h"
 #include "src/firmware/NavDisplay.h"
 #include "src/firmware/TftRasterizer.h"
@@ -58,12 +61,21 @@ constexpr size_t LOW_MEMORY_EASE_STEP_BYTES = 64;
 // first, twice as long each time they are trimmed again soon after coming back, up to the cap.
 constexpr uint32_t BUILDINGS_OFF_FIRST_MILLIS = 30000;
 constexpr uint32_t BUILDINGS_OFF_CAP_MILLIS = 300000;
+// After a finished update, long enough for the phone to get the last status before the board restarts.
+constexpr uint32_t RESTART_AFTER_UPDATE_MILLIS = 1500;
+// A new firmware that restarts this often before any phone connects is given up for the previous one.
+constexpr int MAX_UNCONFIRMED_BOOTS = 3;
 
 NavDisplay display;
 TftRasterizer rasterizer(display, BAND_HEIGHT);
 FlashSectionStorage sectionStorage;
 BleLink bleLink;
 TouchInput touchInput;
+FirmwareUpdater firmwareUpdater;
+// Settings kept across restarts: the rider's 12/24-hour clock ("clock24"), for the time the board reads itself, and
+// how often a new firmware has started without a phone connecting ("pendingBoots", -1 once confirmed).
+Preferences savedSettings;
+uint32_t updateFinishedAtMillis = 0;
 board::ESP32Core *core = nullptr;  // touched only by frameBuilderTask once it runs
 // False until display, storage, BLE and the band buffer are all up; the loop does nothing until then.
 bool isReady = false;
@@ -117,19 +129,114 @@ void sendStatus(bool isForced) {
     bleLink.publishStatus(status->encodeStatus(), isForced);
 }
 
+// Tells the phone (and USB serial) where the update is, and puts its progress on the screen.
+void reportFirmwareStatus() {
+    FirmwareUpdater::State state = firmwareUpdater.state();
+    bleLink.notifyControl(firmwareUpdater.encodeStatus());
+    Serial.printf("firmware: state %d, error %d, next %u\n", static_cast<int>(state),
+                  static_cast<int>(firmwareUpdater.error()), static_cast<unsigned>(firmwareUpdater.nextOffset()));
+    bool isFinished = state == FirmwareUpdater::State::FINISHED;
+    core->firmwareUpdate.isActive = state == FirmwareUpdater::State::RECEIVING || isFinished;
+    core->firmwareUpdate.isRestarting = isFinished;
+    core->firmwareUpdate.percent = firmwareUpdater.calculatePercent();
+    if (isFinished) {
+        updateFinishedAtMillis = millis();
+        // The new firmware must reach a phone to stay; it was written to the slot the board will now start.
+        savedSettings.putString("pendingSlot", esp_ota_get_boot_partition()->label);
+        savedSettings.putInt("pendingBoots", 0);
+    }
+}
+
+void receiveControlMessages() {
+    IncomingControl controlMessage;
+    while (bleLink.takeControlMessage(controlMessage)) {
+        uint8_t kind = controlMessage.length > 0 ? controlMessage.bytes[0] : 0;
+        if (kind == board::BoardControl::PHONE_STATUS) {
+            if (auto status = board::PhoneStatus::decodePhoneStatus(controlMessage.bytes, controlMessage.length)) {
+                core->phoneStatus = status;
+            }
+        } else if (kind == board::BoardControl::FIRMWARE_BEGIN) {
+            firmwareUpdater.beginUpdate(controlMessage.bytes, controlMessage.length, core->isNavigating(readClockSeconds()));
+            reportFirmwareStatus();
+        } else if (kind == board::BoardControl::FIRMWARE_ABORT) {
+            if (firmwareUpdater.abortUpdate(FirmwareUpdater::Error::ABORTED)) reportFirmwareStatus();
+        }
+    }
+}
+
+// A firmware installed by an update is kept once a phone has connected to it (so it can at least take the next
+// update); until then each start counts against it (rollBackUnconfirmedFirmware).
+void confirmRunningFirmware() {
+    static bool isConfirmed = false;
+    if (isConfirmed) return;
+    isConfirmed = true;
+    if (savedSettings.getInt("pendingBoots", -1) < 0) return;
+    savedSettings.putInt("pendingBoots", -1);
+    Serial.println("firmware: the new firmware is confirmed (a phone connected)");
+}
+
+// The Arduino core's bootloader does not roll back a bad update by itself, so the firmware does: a new one that keeps
+// restarting (a crash, or the rider power-cycling a board that cannot reach the phone) before any phone connected is
+// given up, and the board starts the previous firmware, still in the other slot.
+void rollBackUnconfirmedFirmware() {
+    int pendingBoots = savedSettings.getInt("pendingBoots", -1);
+    if (pendingBoots < 0) return;
+    // Another firmware runs (flashed over USB since): the pending update no longer matters.
+    if (savedSettings.getString("pendingSlot", "") != esp_ota_get_running_partition()->label) {
+        savedSettings.putInt("pendingBoots", -1);
+        return;
+    }
+    if (pendingBoots < MAX_UNCONFIRMED_BOOTS) {
+        savedSettings.putInt("pendingBoots", pendingBoots + 1);
+        return;
+    }
+    savedSettings.putInt("pendingBoots", -1);
+    const esp_partition_t *previousSlot = esp_ota_get_next_update_partition(nullptr);
+    Serial.printf("firmware: started %d times without a phone; going back to the firmware in %s\n", pendingBoots,
+                  previousSlot->label);
+    Serial.flush();
+    if (esp_ota_set_boot_partition(previousSlot) == ESP_OK) ESP.restart();
+}
+
 void receiveQueuedWrites() {
     while (bleLink.takeLivePacket(incomingWrite)) {
         if (!core->receiveLivePacket(incomingWrite.bytes, incomingWrite.length, readClockSeconds())) {
             builderStats.rejectedPacketCount++;
         }
     }
+    // Control first: an update's begin must be seen before its first chunks, which share the chunk queue.
+    receiveControlMessages();
     while (bleLink.takeMapChunk(incomingChunk)) {
-        if (core->receiveMapChunk(incomingChunk.bytes, incomingChunk.length)) sendStatus(false);
+        if (incomingChunk.isFirmware) {
+            if (firmwareUpdater.writeChunk(incomingChunk.bytes, incomingChunk.length, millis())) reportFirmwareStatus();
+            core->firmwareUpdate.percent = firmwareUpdater.calculatePercent();
+        } else if (core->receiveMapChunk(incomingChunk.bytes, incomingChunk.length)) {
+            sendStatus(false);
+        }
     }
     if (bleLink.consumeSubscription()) sendStatus(true);
     board::PhoneClock phoneClock;
-    if (bleLink.takeClock(phoneClock)) core->receiveClock(phoneClock, readClockSeconds());
-    core->isPhoneConnected = bleLink.connectedCount > 0;
+    if (bleLink.phoneNotifications.takeClock(phoneClock)) {
+        Serial.printf("clock: from the phone's Current Time Service, UTC offset %d s\n",
+                      static_cast<int>(phoneClock.utcOffsetSeconds));
+        core->receiveClock(phoneClock, readClockSeconds());
+    }
+    if (bleLink.takeClock(phoneClock)) {
+        core->receiveClock(phoneClock, readClockSeconds());
+        if (phoneClock.uses24HourClock != bleLink.phoneNotifications.uses24HourClock) {
+            bleLink.phoneNotifications.uses24HourClock = phoneClock.uses24HourClock;
+            savedSettings.putBool("clock24", phoneClock.uses24HourClock);
+        }
+    }
+    bool isConnectedNow = bleLink.connectedCount > 0;
+    if (core->isPhoneConnected && !isConnectedNow) {
+        // The phone left: its battery and music are no longer known, and an update cannot go on.
+        core->phoneStatus.reset();
+        core->mediaPlayer.clearPlayer();
+        if (firmwareUpdater.abortUpdate(FirmwareUpdater::Error::ABORTED)) reportFirmwareStatus();
+    }
+    core->isPhoneConnected = isConnectedNow;
+    if (isConnectedNow) confirmRunningFirmware();
     core->hasPairingFailed = bleLink.wasPairingDeclined;
     board::NotificationCenter &notificationCenter = core->notificationCenter;
     NotificationEvent notificationEvent;
@@ -188,6 +295,21 @@ void receiveQueuedWrites() {
     while (core->callLog.takeAction(callAction)) {
         Serial.printf("call: pressing the %s button\n", callAction.isPositive ? "positive" : "negative");
         bleLink.phoneNotifications.requestAction(callAction.uid, callAction.isPositive);
+    }
+    MediaEvent mediaEvent;
+    while (bleLink.phoneMedia.takeEvent(mediaEvent)) {
+        if (mediaEvent.isCommandList) {
+            core->mediaPlayer.receiveAvailableCommands(mediaEvent.value, mediaEvent.length);
+        } else {
+            core->mediaPlayer.receiveAttribute(mediaEvent.entity, mediaEvent.attribute,
+                                               std::string(reinterpret_cast<const char *>(mediaEvent.value), mediaEvent.length),
+                                               readClockSeconds());
+        }
+    }
+    uint8_t mediaCommand = 0;
+    while (core->mediaPlayer.takeCommand(mediaCommand)) {
+        Serial.printf("music: sending command %u\n", static_cast<unsigned>(mediaCommand));
+        bleLink.phoneNotifications.requestMediaCommand(mediaCommand);
     }
 }
 
@@ -255,6 +377,7 @@ void reportOnSerial() {
                   bleLink.securityRequestResult.load(), bleLink.pairingCompleteCount.load(),
                   bleLink.isLastPairingEncrypted.load(), bleLink.isLastPairingBonded.load(),
                   bleLink.wasPairingDeclined.load(), NimBLEDevice::getNumBonds());
+    Serial.printf("music %s (%d dropped) | ", bleLink.phoneMedia.isReady ? "ready" : "off", bleLink.phoneMedia.droppedCount.load());
     Serial.printf("advertising restarts %d | notifications: %s, %d events, %d requested, %d shown, %d dropped\n",
                   bleLink.advertisingRestartCount.load(),
                   NOTIFICATION_STATES[static_cast<int>(bleLink.phoneNotifications.state.load())],
@@ -299,6 +422,11 @@ void frameBuilderTask(void *) {
                 buildOutOfMemoryCount++;
                 lowMemoryFreeBytes = std::min(lowMemoryFreeBytes + LOW_MEMORY_RAISE_STEP_BYTES, LOW_MEMORY_FREE_BYTES_CAP);
             }
+        }
+        if (firmwareUpdater.state() == FirmwareUpdater::State::FINISHED && millis() - updateFinishedAtMillis > RESTART_AFTER_UPDATE_MILLIS) {
+            Serial.println("firmware: restarting into the new firmware");
+            Serial.flush();
+            ESP.restart();
         }
         // The status also goes out once a second, so the iPhone sees sections the store dropped behind the rider.
         if (millis() - builderStats.lastStatusAtMillis >= STATUS_REPEAT_MILLIS) sendStatus(false);
@@ -358,6 +486,8 @@ void drawFrame(const board::DrawList &commands) {
 // the phone had written them over BLE (tools/replay_drive.py plays a recorded drive). "N <app>|<title>|<message>"
 // shows a made-up phone notification; "G <t|d|u|s> <x0> <y0> <x1> <y1>" is a tap, swipe down, swipe up or swipe sideways.
 // "K r|a|m <uid> <caller>" fakes a ringing, answered or missed call (upper case: a WhatsApp one), "K e <uid>" ends it.
+// "M <entity> <attribute> <value>" fakes an AMS attribute update; "U <hex>" and "F <hex>" are a board-control message
+// and a firmware chunk, queued as if the phone had written them (tools/update_firmware_serial.py).
 void receiveSerialCommands() {
     static String commandLine;
     while (Serial.available() > 0) {
@@ -407,6 +537,17 @@ void receiveSerialCommands() {
             std::strcpy(event.positiveLabel, kind == 'r' ? "Answer" : "");
             std::strcpy(event.negativeLabel, kind == 'r' ? "Decline" : kind == 'a' ? "End" : "Clear");
             if (event.uid != 0) bleLink.phoneNotifications.enqueueEvent(event);
+        } else if (commandLine.startsWith("M ")) {
+            MediaEvent event;
+            int entity = 0, attribute = 0, valueStart = 0;
+            if (sscanf(commandLine.c_str() + 2, "%d %d %n", &entity, &attribute, &valueStart) >= 2) {
+                event.entity = static_cast<uint8_t>(entity);
+                event.attribute = static_cast<uint8_t>(attribute);
+                String value = commandLine.substring(2 + valueStart);
+                event.length = static_cast<uint8_t>(std::min<size_t>(value.length(), MediaEvent::MAX_VALUE_BYTES));
+                std::memcpy(event.value, value.c_str(), event.length);
+                bleLink.phoneMedia.enqueueEvent(event);
+            }
         } else if (commandLine.startsWith("N ")) {
             NotificationEvent event;
             event.uid = millis();
@@ -418,16 +559,29 @@ void receiveSerialCommands() {
                 commandLine.substring(messageStart).toCharArray(event.message, sizeof(event.message));
                 bleLink.phoneNotifications.enqueueEvent(event);
             }
-        } else if (commandLine.length() > 2 && (commandLine[0] == 'C' || commandLine[0] == 'P' || commandLine[0] == 'T') &&
-                   commandLine[1] == ' ') {
+        } else if (commandLine.length() > 2 && strchr("CPTUF", commandLine[0]) != nullptr && commandLine[1] == ' ') {
             static uint8_t decoded[IncomingWrite::MAX_BYTES];
             size_t decodedLength = 0;
-            for (size_t index = 2; index + 1 < commandLine.length() && decodedLength < sizeof(decoded); index += 2) {
+            // An optional " <sum>" after the hex: the bytes' sum mod 65536 (firmware chunks; a damaged line is dropped,
+            // and the updater asks for it again).
+            int checksumStart = commandLine.indexOf(' ', 2);
+            size_t hexEnd = checksumStart < 0 ? commandLine.length() : static_cast<size_t>(checksumStart);
+            for (size_t index = 2; index + 1 < hexEnd && decodedLength < sizeof(decoded); index += 2) {
                 char pair[3] = {commandLine[index], commandLine[index + 1], 0};
                 decoded[decodedLength++] = static_cast<uint8_t>(strtoul(pair, nullptr, 16));
             }
+            uint32_t byteSum = 0;
+            for (size_t index = 0; index < decodedLength; index++) byteSum += decoded[index];
+            if (checksumStart > 0 && strtoul(commandLine.c_str() + checksumStart + 1, nullptr, 16) != (byteSum & 0xFFFF)) {
+                commandLine = "";
+                continue;
+            }
             if (commandLine[0] == 'C') {
                 bleLink.enqueueMapChunk(decoded, decodedLength);
+            } else if (commandLine[0] == 'U') {
+                bleLink.enqueueControlMessage(decoded, decodedLength);
+            } else if (commandLine[0] == 'F') {
+                bleLink.enqueueFirmwareChunk(decoded, decodedLength);
             } else if (commandLine[0] == 'T') {
                 bleLink.storeClock(decoded, decodedLength);
             } else {
@@ -444,6 +598,8 @@ void setup() {
     // Room for replayed chunk lines that arrive while the loop is busy drawing (~40 ms is ~3.6 KB at this speed).
     Serial.setRxBufferSize(16 * 1024);
     Serial.begin(921600);
+    savedSettings.begin("navboard", false);
+    rollBackUnconfirmedFirmware();
     display.init();
     display.setRotation(0);
     display.setBrightness(255);
@@ -458,6 +614,7 @@ void setup() {
         showStartupError("Bluetooth failed to start");
         return;
     }
+    bleLink.phoneNotifications.uses24HourClock = savedSettings.getBool("clock24", true);
     if (!touchInput.start(display.width(), display.height())) {
         showStartupError("Touch failed to start");
         return;
@@ -475,6 +632,17 @@ void setup() {
         showStartupError("Frame builder failed to start");
         return;
     }
+    // The app compares this with the image it carries to offer an update (reading the whole image takes a moment,
+    // so once, here).
+    String firmwareMd5 = ESP.getSketchMD5();
+    std::vector<uint8_t> boardInfo{board::BoardControl::BOARD_INFO};
+    boardInfo.insert(boardInfo.end(), firmwareMd5.c_str(), firmwareMd5.c_str() + firmwareMd5.length());
+    bleLink.publishBoardInfo(boardInfo);
+    const esp_partition_t *runningPartition = esp_ota_get_running_partition();
+    esp_ota_img_states_t imageState = ESP_OTA_IMG_UNDEFINED;
+    esp_ota_get_state_partition(runningPartition, &imageState);
+    Serial.printf("firmware: running from %s (state %d), md5 %s, %u bytes\n", runningPartition->label,
+                  static_cast<int>(imageState), firmwareMd5.c_str(), static_cast<unsigned>(ESP.getSketchSize()));
     isReady = true;
     Serial.printf("NavFirmware ready: store budget %d KB, heap %lu, max block %lu\n",
                   sectionStorage.calculateBudgetBytes() / 1024, static_cast<unsigned long>(ESP.getFreeHeap()),

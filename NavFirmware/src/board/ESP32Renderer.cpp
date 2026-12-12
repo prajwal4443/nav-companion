@@ -108,8 +108,6 @@ constexpr double BUILDING_LEAN_FRACTION = 0.06;
 constexpr double BUILDING_VIEW_MARGIN_METERS = 60.0;
 // Clear space between two name plates, and between a plate and the map's edge, in pixels at scale 1.
 constexpr int LABEL_GAP_PIXELS = 2;
-// Without a live packet for this long, navigation is over (or the phone gone) and the home screen comes back.
-constexpr double NAVIGATION_TIMEOUT_SECONDS = 10.0;
 // The home screen's clock digits, at scale 1 (the 2.8" board draws them 52 px tall with its digits-only font).
 constexpr int HOME_CLOCK_SIZE = 26;
 
@@ -1001,6 +999,48 @@ DrawList buildBanner(const NavFrame &frame, const DisplayProfile &profile) {
     return commands;
 }
 
+// "82%"; empty when the phone has not said.
+std::string formatBatteryText(const PhoneStatus &status) {
+    if (status.batteryPercent < 0) return std::string();
+    return std::to_string(status.batteryPercent) + "%";
+}
+
+// Green while charging, red at 20% and below, grey otherwise.
+int pickBatteryColor(const PhoneStatus &status) {
+    if (status.isCharging) return ESP32Palette::ETA_GREEN;
+    return status.batteryPercent <= 20 ? ESP32Palette::DECLINE_RED : ESP32Palette::LIGHT_GREY;
+}
+
+// Text whose right end is `right`.
+DrawCommand makeRightAlignedText(const std::string &text, int right, int centerY, int size, int color) {
+    int width = static_cast<int>(estimateTextWidth(text, size)) + 2;
+    return makeLeftAlignedText(text, right - width, centerY, width, size, color);
+}
+
+// The mobile-signal icon, four rising bars with their bottom left at (left, bottom). iOS gives apps no signal strength,
+// so all four are drawn: white while the phone has mobile data, grey when it is offline (data off, or no signal).
+void appendSignalBars(DrawList &commands, int left, int bottom, int scale, int color) {
+    for (int bar = 0; bar < 4; bar++) {
+        int barHeight = (2 + 2 * bar) * scale;
+        commands.push_back(makeFillRect(left + bar * 3 * scale, bottom - barHeight, 2 * scale, barHeight, color, 0));
+    }
+}
+
+// The phone's battery at the ETA strip's right end; at its left end the signal bars, grey when the phone is offline
+// (no reroutes or new map sections then).
+void appendEtaPhoneStatus(DrawList &commands, const PhoneStatus &status, const DisplayProfile &profile) {
+    int scale = profile.scale;
+    int rowY = profile.calculateMapBottom() + 6 * scale;
+    std::string battery = formatBatteryText(status);
+    if (!battery.empty()) {
+        commands.push_back(makeRightAlignedText(battery, profile.width - 3 * scale, rowY, 6 * scale, pickBatteryColor(status)));
+    }
+    if (status.network == PhoneStatus::Network::CELLULAR || status.network == PhoneStatus::Network::NONE) {
+        int color = status.network == PhoneStatus::Network::CELLULAR ? ESP32Palette::WHITE : ESP32Palette::GREY;
+        appendSignalBars(commands, 3 * scale, rowY + 4 * scale, scale, color);
+    }
+}
+
 DrawList buildEtaBar(const NavFrame &frame, const DisplayProfile &profile) {
     int scale = profile.scale;
     int barTop = profile.calculateMapBottom();
@@ -1465,6 +1505,159 @@ DrawList buildActiveCallBar(const CallRecord &call, double nowSeconds, const Dis
     return commands;
 }
 
+// Music buttons: previous, play/pause, next. Their drawn half-size and, in the navigation bar, their width (scale-1).
+constexpr uint8_t MEDIA_BUTTON_COMMANDS[] = {AmsId::COMMAND_PREVIOUS_TRACK, AmsId::COMMAND_TOGGLE_PLAY_PAUSE,
+                                             AmsId::COMMAND_NEXT_TRACK};
+constexpr int MEDIA_BAR_BUTTONS_LEFT = 54;
+constexpr int MEDIA_BAR_BUTTON_WIDTH = 22;
+// The home screen's music card (scale-1): its top, height and the centre line of its buttons.
+constexpr int MEDIA_CARD_TOP = 84;
+constexpr int MEDIA_CARD_HEIGHT = 58;
+constexpr int MEDIA_CARD_BUTTONS_Y = 125;
+
+// One music button's icon, drawn from triangles and bars; grey when the playing app does not offer it.
+void appendMediaIcon(DrawList &commands, uint8_t commandId, bool isPlaying, PixelPoint center, int halfSize, bool isEnabled) {
+    int color = isEnabled ? ESP32Palette::WHITE : ESP32Palette::DIVIDER;
+    int x = center.x;
+    int y = center.y;
+    int half = halfSize;
+    if (commandId == AmsId::COMMAND_TOGGLE_PLAY_PAUSE && isPlaying) {
+        int barWidth = std::max(2, half * 2 / 3);
+        commands.push_back(makeFillRect(x - half + 1, y - half, barWidth, 2 * half, color, 0));
+        commands.push_back(makeFillRect(x + half - barWidth - 1, y - half, barWidth, 2 * half, color, 0));
+        return;
+    }
+    if (commandId == AmsId::COMMAND_TOGGLE_PLAY_PAUSE) {
+        commands.push_back(makeFillPolygon({{static_cast<int16_t>(x - half * 3 / 4), static_cast<int16_t>(y - half)},
+                                            {static_cast<int16_t>(x + half), static_cast<int16_t>(y)},
+                                            {static_cast<int16_t>(x - half * 3 / 4), static_cast<int16_t>(y + half)}},
+                                           color));
+        return;
+    }
+    // Next: a triangle pointing right and a bar after it; previous is its mirror image.
+    int direction = commandId == AmsId::COMMAND_NEXT_TRACK ? 1 : -1;
+    int barWidth = std::max(2, half / 3);
+    int tipX = x + direction * (half - barWidth);
+    commands.push_back(makeFillPolygon({{static_cast<int16_t>(x - direction * half), static_cast<int16_t>(y - half)},
+                                        {static_cast<int16_t>(tipX), static_cast<int16_t>(y)},
+                                        {static_cast<int16_t>(x - direction * half), static_cast<int16_t>(y + half)}},
+                                       color));
+    int barLeft = direction > 0 ? tipX : x - half;
+    commands.push_back(makeFillRect(barLeft, y - half, barWidth, 2 * half, color, 0));
+}
+
+// "Artist - Spotify", or whichever of the two is known.
+std::string formatMediaSource(const MediaPlayer &player) {
+    if (player.trackArtist().empty()) return player.appName();
+    if (player.appName().empty()) return player.trackArtist();
+    return player.trackArtist() + " - " + player.appName();
+}
+
+// During navigation: the playing track and its buttons, over the ETA strip, for a few seconds after a new track, or
+// shown and hidden by a tap in the middle of the map.
+DrawList buildMediaBar(const MediaPlayer &player, const DisplayProfile &profile) {
+    int scale = profile.scale;
+    int barHeight = ACTIVE_CALL_BAR_HEIGHT * scale;
+    int barTop = profile.height - barHeight;
+    int textLeft = 6 * scale;
+    int textWidth = (MEDIA_BAR_BUTTONS_LEFT - 8) * scale;
+    DrawList commands;
+    commands.push_back(makeFillRect(0, barTop, profile.width, barHeight, ESP32Palette::NOTIFICATION_CARD, 0));
+    commands.push_back(makeLeftAlignedText(fitOneLine(player.trackTitle(), textWidth, 7 * scale), textLeft,
+                                           barTop + 10 * scale, textWidth, 7 * scale, ESP32Palette::WHITE));
+    commands.push_back(makeLeftAlignedText(fitOneLine(formatMediaSource(player), textWidth, 6 * scale), textLeft,
+                                           barTop + 22 * scale, textWidth, 6 * scale, ESP32Palette::LIGHT_GREY));
+    for (int index = 0; index < 3; index++) {
+        int centerX = (MEDIA_BAR_BUTTONS_LEFT + MEDIA_BAR_BUTTON_WIDTH * index + MEDIA_BAR_BUTTON_WIDTH / 2) * scale;
+        uint8_t commandId = MEDIA_BUTTON_COMMANDS[index];
+        appendMediaIcon(commands, commandId, player.isPlaying(), {static_cast<int16_t>(centerX),
+                        static_cast<int16_t>(barTop + barHeight / 2)}, 6 * scale, player.isCommandAvailable(commandId));
+    }
+    return commands;
+}
+
+// The home screen's music card: track, artist and app, progress, and big buttons.
+DrawList buildMediaCard(const MediaPlayer &player, double nowSeconds, const DisplayProfile &profile) {
+    int scale = profile.scale;
+    int left = 4 * scale;
+    int width = profile.width - 2 * left;
+    int top = MEDIA_CARD_TOP * scale;
+    int textLeft = left + 6 * scale;
+    int textWidth = width - 12 * scale;
+    DrawList commands;
+    commands.push_back(makeFillRect(left, top, width, MEDIA_CARD_HEIGHT * scale, ESP32Palette::NOTIFICATION_CARD, 6 * scale));
+    commands.push_back(makeLeftAlignedText(fitOneLine(player.trackTitle(), textWidth, 8 * scale), textLeft, top + 9 * scale,
+                                           textWidth, 8 * scale, ESP32Palette::WHITE));
+    commands.push_back(makeLeftAlignedText(fitOneLine(formatMediaSource(player), textWidth, 6 * scale), textLeft,
+                                           top + 19 * scale, textWidth, 6 * scale, ESP32Palette::LIGHT_GREY));
+    if (player.durationSeconds() > 0) {
+        int progressTop = top + 26 * scale;
+        int progressWidth = static_cast<int>(textWidth * player.calculateElapsedSeconds(nowSeconds) / player.durationSeconds());
+        commands.push_back(makeFillRect(textLeft, progressTop, textWidth, scale * 2, ESP32Palette::DIVIDER, 0));
+        commands.push_back(makeFillRect(textLeft, progressTop, progressWidth, scale * 2, ESP32Palette::ETA_GREEN, 0));
+    }
+    for (int index = 0; index < 3; index++) {
+        int centerX = profile.width * (2 * index + 1) / 6;
+        uint8_t commandId = MEDIA_BUTTON_COMMANDS[index];
+        appendMediaIcon(commands, commandId, player.isPlaying(),
+                        {static_cast<int16_t>(centerX), static_cast<int16_t>(MEDIA_CARD_BUTTONS_Y * scale)}, 9 * scale,
+                        player.isCommandAvailable(commandId));
+    }
+    return commands;
+}
+
+// The home screen's top line: the phone's network on the left, its battery on the right.
+DrawList buildPhoneStatusRow(const PhoneStatus &status, const DisplayProfile &profile) {
+    int scale = profile.scale;
+    int rowY = 8 * scale;
+    DrawList commands;
+    if (status.network == PhoneStatus::Network::WIFI) {
+        commands.push_back(makeLeftAlignedText("Wi-Fi", 6 * scale, rowY, profile.width / 2, 7 * scale, ESP32Palette::LIGHT_GREY));
+    } else if (status.network != PhoneStatus::Network::UNKNOWN) {
+        // Signal bars and the network's generation; both grey while the phone has no mobile data.
+        int color = status.network == PhoneStatus::Network::CELLULAR ? ESP32Palette::WHITE : ESP32Palette::GREY;
+        appendSignalBars(commands, 6 * scale, rowY + 4 * scale, scale, color);
+        commands.push_back(makeLeftAlignedText(status.formatRadio(), 19 * scale, rowY, profile.width / 3, 7 * scale, color));
+    }
+    std::string battery = formatBatteryText(status);
+    if (battery.empty()) return commands;
+    // A battery outline filled to the level, and the percentage before it.
+    int iconWidth = 13 * scale;
+    int iconHeight = 6 * scale;
+    int iconLeft = profile.width - 6 * scale - iconWidth - scale;
+    int iconTop = rowY - iconHeight / 2;
+    int color = pickBatteryColor(status);
+    commands.push_back(makeFillRect(iconLeft, iconTop, iconWidth, iconHeight, ESP32Palette::LIGHT_GREY, scale));
+    commands.push_back(makeFillRect(iconLeft + iconWidth, iconTop + iconHeight / 4, scale, iconHeight / 2,
+                                    ESP32Palette::LIGHT_GREY, 0));
+    commands.push_back(makeFillRect(iconLeft + scale, iconTop + scale, iconWidth - 2 * scale, iconHeight - 2 * scale,
+                                    ESP32Palette::BLACK, 0));
+    int levelWidth = std::max(scale, (iconWidth - 2 * scale) * status.batteryPercent / 100);
+    commands.push_back(makeFillRect(iconLeft + scale, iconTop + scale, levelWidth, iconHeight - 2 * scale, color, 0));
+    std::string batteryText = status.isCharging ? battery + " +" : battery;
+    commands.push_back(makeRightAlignedText(batteryText, iconLeft - 3 * scale, rowY, 7 * scale, color));
+    return commands;
+}
+
+// While an update is written: only its progress (the map and notifications wait).
+DrawList buildFirmwareUpdateScreen(const FirmwareUpdateView &update, const DisplayProfile &profile) {
+    int scale = profile.scale;
+    int centerX = profile.width / 2;
+    int barWidth = profile.width - 40 * scale;
+    int barTop = 92 * scale;
+    DrawList commands;
+    commands.push_back(makeText(update.isRestarting ? "Update done" : "Updating firmware", {centerX, 52 * scale}, 9 * scale,
+                                ESP32Palette::WHITE, 0));
+    commands.push_back(makeText(update.isRestarting ? "Restarting..." : std::to_string(update.percent) + "%",
+                                {centerX, 74 * scale}, 12 * scale, ESP32Palette::ETA_GREEN, 0));
+    commands.push_back(makeFillRect(20 * scale, barTop, barWidth, 4 * scale, ESP32Palette::DIVIDER, 2 * scale));
+    commands.push_back(makeFillRect(20 * scale, barTop, barWidth * update.percent / 100, 4 * scale, ESP32Palette::ETA_GREEN,
+                                    2 * scale));
+    commands.push_back(makeText("Keep the phone close", {centerX, 110 * scale}, 7 * scale, ESP32Palette::GREY, 0));
+    commands.push_back(makeText("and the app open", {centerX, 120 * scale}, 7 * scale, ESP32Palette::GREY, 0));
+    return commands;
+}
+
 DrawList buildHomeScreen(const ESP32Core &core, double nowSeconds, const DisplayProfile &profile) {
     static const char *const WEEKDAY_NAMES[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
     static const char *const MONTH_NAMES[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
@@ -1477,7 +1670,8 @@ DrawList buildHomeScreen(const ESP32Core &core, double nowSeconds, const Display
     std::optional<LocalTime> localTime = core.calculateLocalTime(nowSeconds);
     if (!localTime) {
         commands.push_back(makeText("--:--", {centerX, clockY}, clockSize, ESP32Palette::GREY, 0));
-        commands.push_back(makeText("Open the app to set the clock", {centerX, clockY + 24 * scale}, 6 * scale,
+        commands.push_back(makeText(core.isPhoneConnected ? "Getting the time from the phone" : "Connect the phone for the time",
+                                    {centerX, clockY + 24 * scale}, 6 * scale,
                                     ESP32Palette::GREY, 0));
     } else {
         int hour = localTime->hour;
@@ -1496,6 +1690,8 @@ DrawList buildHomeScreen(const ESP32Core &core, double nowSeconds, const Display
         std::string dateLine = suffix.empty() ? std::string(dateText) : suffix + "  " + dateText;
         commands.push_back(makeText(dateLine, {centerX, clockY + 24 * scale}, 8 * scale, ESP32Palette::WHITE, 0));
     }
+    if (core.phoneStatus) appendCommands(commands, buildPhoneStatusRow(*core.phoneStatus, profile));
+    if (core.mediaPlayer.hasTrack()) appendCommands(commands, buildMediaCard(core.mediaPlayer, nowSeconds, profile));
     bool isConnected = core.isPhoneConnected;
     if (isConnected && core.hasPairingFailed) {
         // Notifications need pairing; the usual cure is a fresh pairing from the phone's side.
@@ -1511,13 +1707,15 @@ DrawList buildHomeScreen(const ESP32Core &core, double nowSeconds, const Display
     return commands;
 }
 
-// The notification banner at the top and, during a call, the call bar at the bottom.
+// The notification banner at the top and, at the bottom, the call bar during a call or else the music bar.
 void appendNotificationBanner(DrawList &commands, const ESP32Core &core, double nowSeconds, const DisplayProfile &profile) {
     if (const PhoneNotification *banner = core.notificationCenter.findBanner(nowSeconds)) {
         appendCommands(commands, buildNotificationBanner(*banner, core.uses24HourClock(), profile));
     }
     if (const CallRecord *active = core.callLog.findActive()) {
         appendCommands(commands, buildActiveCallBar(*active, nowSeconds, profile));
+    } else if (core.isNavigating(nowSeconds) && core.mediaPlayer.isBarShown(nowSeconds)) {
+        appendCommands(commands, buildMediaBar(core.mediaPlayer, profile));
     }
 }
 
@@ -1528,6 +1726,10 @@ DrawList buildDrawList(ESP32Core &core, double nowSeconds, const DisplayProfile 
     // A ringing call covers everything: answering is the one thing that cannot wait.
     if (const CallRecord *ringing = core.callLog.findRinging()) {
         appendCommands(commands, buildRingingScreen(*ringing, profile));
+        return commands;
+    }
+    if (core.firmwareUpdate.isActive) {
+        appendCommands(commands, buildFirmwareUpdateScreen(core.firmwareUpdate, profile));
         return commands;
     }
     NotificationCenter::View notificationView = notificationCenter.findView(nowSeconds);
@@ -1550,7 +1752,7 @@ DrawList buildDrawList(ESP32Core &core, double nowSeconds, const DisplayProfile 
         appendCommands(commands, buildNotificationDetail(*detail, core.uses24HourClock(), profile));
         return commands;
     }
-    if (!core.latestFrame || nowSeconds - core.latestFrameAtSeconds > NAVIGATION_TIMEOUT_SECONDS) {
+    if (!core.isNavigating(nowSeconds)) {
         appendCommands(commands, buildHomeScreen(core, nowSeconds, profile));
         appendNotificationBanner(commands, core, nowSeconds, profile);
         return commands;
@@ -1569,6 +1771,7 @@ DrawList buildDrawList(ESP32Core &core, double nowSeconds, const DisplayProfile 
     appendCommands(commands, buildSpeedBubble(frame, profile));
     appendCommands(commands, buildBanner(frame, profile));
     appendCommands(commands, buildEtaBar(frame, profile));
+    if (core.phoneStatus) appendEtaPhoneStatus(commands, *core.phoneStatus, profile);
     appendNotificationBanner(commands, core, nowSeconds, profile);
     return commands;
 }
@@ -1647,6 +1850,47 @@ void handleListGesture(ESP32Core &core, const TouchGesture &gesture, double nowS
     center.scrollList(gesture.kind == TouchGesture::Kind::SWIPE_UP ? rows : -rows, visibleRows, nowSeconds);
 }
 
+// Music: the bar's buttons during navigation (a tap in the middle of the map shows or hides the bar, a sideways swipe
+// on it puts it away), the card's buttons on the home screen. True when the touch was for the music.
+bool handleMediaGesture(ESP32Core &core, const TouchGesture &gesture, double nowSeconds, const DisplayProfile &profile) {
+    MediaPlayer &player = core.mediaPlayer;
+    if (!player.hasTrack()) return false;
+    int scale = profile.scale;
+    bool isTap = gesture.kind == TouchGesture::Kind::TAP;
+    if (!core.isNavigating(nowSeconds)) {
+        bool isOnButtons = std::abs(gesture.startY - MEDIA_CARD_BUTTONS_Y * scale) <= 18 * scale;
+        if (!isTap || !isOnButtons) return false;
+        int buttonIndex = std::min(2, std::max(0, gesture.startX * 3 / profile.width));
+        player.requestCommand(MEDIA_BUTTON_COMMANDS[buttonIndex], nowSeconds);
+        return true;
+    }
+    if (player.isBarShown(nowSeconds) && gesture.startY >= profile.height - ACTIVE_CALL_BAR_HEIGHT * scale) {
+        if (gesture.kind == TouchGesture::Kind::SWIPE_SIDEWAYS) {
+            player.hideBar();
+            return true;
+        }
+        player.showBar(nowSeconds);
+        int buttonsLeft = MEDIA_BAR_BUTTONS_LEFT * scale;
+        if (isTap && gesture.startX >= buttonsLeft) {
+            int buttonIndex = std::min(2, (gesture.startX - buttonsLeft) / (MEDIA_BAR_BUTTON_WIDTH * scale));
+            player.requestCommand(MEDIA_BUTTON_COMMANDS[buttonIndex], nowSeconds);
+        }
+        return true;
+    }
+    // The middle third of the map, both ways: big enough to hit on a bike, clear of the turn banner and ETA strip.
+    int mapTop = profile.calculateMapTop();
+    int mapHeight = profile.calculateMapBottom() - mapTop;
+    bool isInMiddle = gesture.startX >= profile.width / 3 && gesture.startX < profile.width * 2 / 3 &&
+                      gesture.startY >= mapTop + mapHeight / 3 && gesture.startY < mapTop + mapHeight * 2 / 3;
+    if (!isTap || !isInMiddle) return false;
+    if (player.isBarShown(nowSeconds)) {
+        player.hideBar();
+    } else {
+        player.showBar(nowSeconds);
+    }
+    return true;
+}
+
 // One call: its Call back button presses iOS's action; a tap elsewhere or a swipe up goes back; sideways removes it.
 void handleCallDetailGesture(ESP32Core &core, const TouchGesture &gesture, double nowSeconds, const DisplayProfile &profile) {
     NotificationCenter &center = core.notificationCenter;
@@ -1676,6 +1920,7 @@ void handleGesture(ESP32Core &core, const TouchGesture &gesture, double nowSecon
         handleRingingGesture(core.callLog, *ringing, gesture, profile);
         return;
     }
+    if (core.firmwareUpdate.isActive) return;
     bool isTap = gesture.kind == TouchGesture::Kind::TAP;
     switch (center.findView(nowSeconds)) {
         case NotificationCenter::View::DETAIL:
@@ -1708,6 +1953,7 @@ void handleGesture(ESP32Core &core, const TouchGesture &gesture, double nowSecon
                 center.openList(nowSeconds);
                 return;
             }
+            if (handleMediaGesture(core, gesture, nowSeconds, profile)) return;
             if (const PhoneNotification *banner = center.findBanner(nowSeconds)) {
                 if (gesture.startY >= profile.calculateBannerHeight()) return;
                 if (isTap) center.openDetail(banner->uid, nowSeconds);

@@ -22,7 +22,9 @@ let package = Package(
     ],
     targets: [
         .target(
-            name: "NavCompanion"
+            name: "NavCompanion",
+            // The board's firmware image (NavFirmware/build.sh copies it in), installed over BLE from Settings.
+            resources: [.copy("Firmware")]
         ),
         .target(
             name: "NavShare",

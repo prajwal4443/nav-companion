@@ -5,12 +5,14 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <string>
 #include <vector>
 
 #include "MapSection.h"
 #include "MapStore.h"
 #include "NavFrame.h"
 #include "CallLog.h"
+#include "MediaPlayer.h"
 #include "NotificationCenter.h"
 
 namespace board {
@@ -68,6 +70,54 @@ struct PhoneClock {
     bool uses24HourClock = true;
 
     static std::optional<PhoneClock> decodeClock(const uint8_t *bytes, size_t length);
+    // The iPhone's own Current Time Service, read by the board as soon as the link is paired (no app needed).
+    // `currentTime`: the Current Time characteristic (year u16, month, day, hours, minutes, seconds, weekday,
+    // fractions, adjust reason), the phone's local wall-clock time. `utcOffsetSeconds` comes from Local Time
+    // Information when the phone offers it (decodeUtcOffset); without it the local time is kept with offset 0, which
+    // shows the same on the board. CTS says nothing of 12/24-hour, so the caller passes the last known preference.
+    static std::optional<PhoneClock> decodeCurrentTime(const uint8_t *currentTime, size_t length,
+                                                       std::optional<int32_t> utcOffsetSeconds, bool uses24HourClock);
+    // Local Time Information: time zone i8 (15-minute steps, -128 unknown), DST offset u8 (15-minute steps, 255 unknown).
+    static std::optional<int32_t> decodeUtcOffset(const uint8_t *bytes, size_t length);
+};
+
+// Messages on the board-control characteristic; the first byte says which. Phone -> board: PHONE_STATUS,
+// FIRMWARE_BEGIN and FIRMWARE_ABORT (the image itself goes on the firmware-data characteristic, and the board finishes
+// on its own at the last byte). Board -> phone (read, notify): BOARD_INFO and FIRMWARE_STATUS.
+namespace BoardControl {
+constexpr uint8_t PHONE_STATUS = 0x01;
+// size u32, then the image's MD5 as 32 lowercase hex characters.
+constexpr uint8_t FIRMWARE_BEGIN = 0x10;
+constexpr uint8_t FIRMWARE_ABORT = 0x12;
+// The running firmware's MD5 as 32 lowercase hex characters (the app compares it with the image it carries).
+constexpr uint8_t BOARD_INFO = 0x81;
+// state u8, error u8, next offset the board needs u32.
+constexpr uint8_t FIRMWARE_STATUS = 0x82;
+constexpr size_t MAX_MESSAGE_BYTES = 40;
+}  // namespace BoardControl
+
+// The phone's battery and network, sent by the app now and then, little-endian after the PHONE_STATUS byte:
+// battery percent u8 (255 unknown), flags u8 (bit 0 charging), network u8 (0 unknown, 1 none, 2 Wi-Fi, 3 cellular),
+// radio u8 (0 unknown, 2 2G, 3 3G, 4 LTE, 5 5G). iOS gives apps no signal strength, so there are no bars.
+struct PhoneStatus {
+    enum class Network : uint8_t { UNKNOWN = 0, NONE = 1, WIFI = 2, CELLULAR = 3 };
+    static constexpr size_t ENCODED_BYTES = 5;
+    int batteryPercent = -1;
+    bool isCharging = false;
+    Network network = Network::UNKNOWN;
+    uint8_t radio = 0;
+
+    static std::optional<PhoneStatus> decodePhoneStatus(const uint8_t *bytes, size_t length);
+    // The mobile network's generation: "5G", "LTE", "3G", "2G"; empty when unknown. iOS still reports it with mobile
+    // data off.
+    std::string formatRadio() const;
+};
+
+// An update being written to the board's spare firmware slot, as the screen shows it.
+struct FirmwareUpdateView {
+    bool isActive = false;
+    int percent = 0;
+    bool isRestarting = false;
 };
 
 // Wall-clock time in the phone's time zone, broken down for the home screen.
@@ -94,6 +144,8 @@ class ESP32Core {
 public:
     // A pose glides from the previous packet's pose to the latest one over this long, from the latest packet's arrival.
     static constexpr double INTERPOLATION_SECONDS = 1.0;
+    // Without a live packet for this long, navigation is over (or the phone gone) and the home screen comes back.
+    static constexpr double NAVIGATION_TIMEOUT_SECONDS = 10.0;
 
     ESP32Core(SectionStorage &storage, int storeBudget, size_t maxSectionBytes, size_t maxPartialSections);
 
@@ -109,9 +161,18 @@ public:
     bool hasPairingFailed = false;
     NotificationCenter notificationCenter;
     CallLog callLog;
+    MediaPlayer mediaPlayer;
+    // Set by the firmware from the app's PHONE_STATUS messages; empty when not connected.
+    std::optional<PhoneStatus> phoneStatus;
+    // Set by the firmware while an update is written: the screen then shows only its progress.
+    FirmwareUpdateView firmwareUpdate;
 
     // Returns false (and changes nothing) when the packet does not decode.
     bool receiveLivePacket(const uint8_t *packet, size_t length, double nowSeconds);
+    // True while live packets keep coming (a route is shown).
+    bool isNavigating(double nowSeconds) const {
+        return latestFrame && nowSeconds - latestFrameAtSeconds <= NAVIGATION_TIMEOUT_SECONDS;
+    }
     void receiveClock(const PhoneClock &clock, double nowSeconds);
     // The phone's local time at `nowSeconds`; empty until the phone has sent its clock.
     std::optional<LocalTime> calculateLocalTime(double nowSeconds) const;

@@ -98,6 +98,56 @@ std::vector<uint8_t> ESP32Status::encodeStatus() const {
     return encoded;
 }
 
+std::optional<PhoneStatus> PhoneStatus::decodePhoneStatus(const uint8_t *bytes, size_t length) {
+    if (length < ENCODED_BYTES || bytes[0] != BoardControl::PHONE_STATUS || bytes[3] > 3) return std::nullopt;
+    PhoneStatus status;
+    status.batteryPercent = bytes[1] <= 100 ? bytes[1] : -1;
+    status.isCharging = (bytes[2] & 1) != 0;
+    status.network = static_cast<Network>(bytes[3]);
+    status.radio = bytes[4];
+    return status;
+}
+
+std::string PhoneStatus::formatRadio() const {
+    static const char *const RADIO_NAMES[] = {"", "", "2G", "3G", "LTE", "5G"};
+    return radio < 6 ? RADIO_NAMES[radio] : "";
+}
+
+std::optional<PhoneClock> PhoneClock::decodeCurrentTime(const uint8_t *currentTime, size_t length,
+                                                      std::optional<int32_t> utcOffsetSeconds, bool uses24HourClock) {
+    if (length < 7) return std::nullopt;
+    int64_t year = currentTime[0] | currentTime[1] << 8;
+    int month = currentTime[2];
+    int day = currentTime[3];
+    int hours = currentTime[4];
+    int minutes = currentTime[5];
+    int seconds = currentTime[6];
+    if (year < 2020 || month < 1 || month > 12 || day < 1 || day > 31 || hours > 23 || minutes > 59 || seconds > 59) {
+        return std::nullopt;
+    }
+    // Days since 1970 from the civil date (Howard Hinnant's days_from_civil).
+    int64_t shiftedYear = month <= 2 ? year - 1 : year;
+    int64_t era = shiftedYear / 400;
+    int64_t yearOfEra = shiftedYear - era * 400;
+    int64_t dayOfYear = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1;
+    int64_t dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear;
+    int64_t days = era * 146097 + dayOfEra - 719468;
+    int64_t localSeconds = days * 86400 + hours * 3600 + minutes * 60 + seconds;
+    PhoneClock clock;
+    clock.utcOffsetSeconds = utcOffsetSeconds.value_or(0);
+    clock.unixSeconds = localSeconds - clock.utcOffsetSeconds;
+    clock.uses24HourClock = uses24HourClock;
+    return clock;
+}
+
+std::optional<int32_t> PhoneClock::decodeUtcOffset(const uint8_t *bytes, size_t length) {
+    if (length < 2) return std::nullopt;
+    int timeZoneSteps = static_cast<int8_t>(bytes[0]);
+    if (timeZoneSteps == -128 || timeZoneSteps < -48 || timeZoneSteps > 56) return std::nullopt;
+    int daylightSteps = bytes[1] == 255 ? 0 : bytes[1];
+    return static_cast<int32_t>((timeZoneSteps + daylightSteps) * 15 * 60);
+}
+
 std::optional<PhoneClock> PhoneClock::decodeClock(const uint8_t *bytes, size_t length) {
     if (length != ENCODED_BYTES) return std::nullopt;
     PhoneClock clock;

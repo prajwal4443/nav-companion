@@ -4,19 +4,18 @@ import SwiftUI
 struct SettingsSheet: View {
     @Bindable var session: NavigationSession
     @Environment(\.dismiss) private var dismiss
-    @State private var isInspectorExpanded = false
 
     var body: some View {
         NavigationStack {
             Form {
-                displaySection
-                mapPackSection
                 rideSection
                 voiceSection
                 bleSection
-                boardNotificationsSection
-                nearbyRoadsSection
-                shareTraceSection
+                Section {
+                    NavigationLink("Notifications") { notificationSettings }
+                }
+                boardFirmwareSection
+                mapDataSection
             }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
@@ -24,58 +23,6 @@ struct SettingsSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                 }
-            }
-        }
-    }
-
-    @AppStorage(ShareTrace.storageKey) private var lastShareTrace = ""
-
-    /// What happened to the last place shared from Google Maps / Apple Maps (each step, for tracing wrong results).
-    @ViewBuilder
-    private var shareTraceSection: some View {
-        if !lastShareTrace.isEmpty {
-            Section("Last shared link") {
-                Text(lastShareTrace)
-                    .font(.caption.monospaced())
-                    .textSelection(.enabled)
-            }
-        }
-    }
-
-    private var displaySection: some View {
-        Section("Packets to the board (\(session.displayProfile.label))") {
-            if let frameError = session.frameError {
-                Text(frameError).foregroundStyle(.red).font(.footnote)
-            }
-            DisclosureGroup("Raw BLE packet inspector", isExpanded: $isInspectorExpanded) {
-                if let packet = session.latestPacket {
-                    Text(String(decoding: packet, as: UTF8.self))
-                        .font(.system(.footnote, design: .monospaced))
-                        .textSelection(.enabled)
-                    LabeledContent("Size", value: "\(packet.count) / \(NavPacketCodec.maxPacketBytes) bytes")
-                    LabeledContent("Emit rate", value: session.emittedPacketsPerSecond.formatted(.number.precision(.fractionLength(2))) + " Hz")
-                } else {
-                    Text("No packet yet. Start navigation.").foregroundStyle(.secondary)
-                }
-            }
-        }
-    }
-
-    private var mapPackSection: some View {
-        @Bindable var device = session.simulatedESP32
-        return Section("Map on ESP32") {
-            if let progress = session.mapPackSectionProgress {
-                LabeledContent("Sections on board", value: "\(progress.confirmed) / \(progress.total)")
-            } else {
-                Text(session.routePath == nil ? "No route." : "Building map pack…").foregroundStyle(.secondary)
-            }
-            if let summary = session.mapPackSummary {
-                LabeledContent("Pack size", value: summary)
-            }
-            LabeledContent("Live mode", value: session.liveMode == .map ? "Own map" : "Pixel fallback")
-            Toggle("Pretend map is missing", isOn: $device.isMapForcedMissing)
-            if let mapPackError = session.mapPackError {
-                Text(mapPackError).foregroundStyle(.orange).font(.footnote)
             }
         }
     }
@@ -111,26 +58,65 @@ struct SettingsSheet: View {
 
     private var bleSection: some View {
         let ble = session.bleManager
-        return Section("ESP32 over BLE") {
+        return Section("Board") {
             LabeledContent("Status", value: ble.linkState.rawValue)
             if let peripheralName = ble.peripheralName {
                 LabeledContent("Device", value: peripheralName)
             }
-            LabeledContent("Last packet", value: "\(ble.lastSentByteCount) bytes")
-            LabeledContent("Send rate", value: ble.sentPacketsPerSecond.formatted(.number.precision(.fractionLength(2))) + " Hz")
-            if let maxLength = ble.maxWithoutResponseLength {
-                LabeledContent("Max write (no response)", value: "\(maxLength) bytes")
-            }
-            if let writeType = ble.lastWriteType {
-                LabeledContent("Write type", value: writeType)
-            }
-            if ble.droppedPacketCount > 0 {
-                LabeledContent("Dropped", value: "\(ble.droppedPacketCount)")
-            }
             if let bleError = ble.lastError {
                 Text(bleError).foregroundStyle(.red).font(.footnote)
             }
+            if let frameError = session.frameError {
+                Text(frameError).foregroundStyle(.red).font(.footnote)
+            }
         }
+    }
+
+    private var boardFirmwareSection: some View {
+        let updater = session.firmwareUpdater
+        let boardMD5 = session.bleManager.boardFirmwareMD5
+        return Section {
+            LabeledContent("On the board", value: boardMD5.map { String($0.prefix(8)) } ?? "Unknown")
+            LabeledContent("In this app", value: updater.bundledMD5.map { String($0.prefix(8)) } ?? "None")
+            switch updater.phase {
+            case .sending:
+                ProgressView(value: updater.sentFraction) {
+                    Text("Sending \(Int(updater.sentFraction * 100))%")
+                }
+                Button("Cancel", role: .destructive) { updater.cancelUpdate() }
+            case .restarting:
+                LabeledContent("Status", value: "Board restarting…")
+            case .finished:
+                LabeledContent("Status", value: "Updated")
+            case .failed(let reason):
+                Text(reason).foregroundStyle(.red).font(.footnote)
+            case .idle:
+                EmptyView()
+            }
+            if !updater.isBusy {
+                if updater.isUpdateAvailable {
+                    Button("Update board") { updater.startUpdate() }
+                        .disabled(session.isNavigating)
+                } else if boardMD5 != nil, updater.bundledMD5 != nil {
+                    LabeledContent("Status", value: "Up to date")
+                }
+            }
+        } header: {
+            Text("Board firmware")
+        } footer: {
+            Text("Takes about a minute; keep the app open and the phone near the board. Not during a ride. If the new "
+                 + "firmware cannot start or reach the phone, the board goes back to the old one when restarted. "
+                 + "\"Unknown\" on the board: pair it again (Bluetooth > Forget This Device).")
+        }
+    }
+
+    /// Everything about the board's notifications: on/off, unlisted apps, and each app.
+    private var notificationSettings: some View {
+        Form {
+            boardNotificationsSection
+        }
+        .navigationTitle("Notifications")
+        .navigationBarTitleDisplayMode(.inline)
     }
 
     private var boardNotificationsSection: some View {
@@ -195,26 +181,22 @@ struct SettingsSheet: View {
         }
     }
 
-    private var nearbyRoadsSection: some View {
-        @Bindable var roadFetcher = session.roadFetcher
+    private var mapDataSection: some View {
+        let roadFetcher = session.roadFetcher
         return Section {
-            Toggle("Send nearby roads to ESP32", isOn: $roadFetcher.isEnabled)
             if roadFetcher.routeTileCount > 0 {
                 LabeledContent("Saved for offline", value: "\(roadFetcher.savedRouteTileCount) / \(roadFetcher.routeTileCount) tiles")
             }
             if roadFetcher.isWorking {
                 LabeledContent("Status", value: "Loading tiles…")
             }
-            if let roadsInPacket = session.latestNearbyRoadCount {
-                LabeledContent("Roads in last packet", value: "\(roadsInPacket)")
-            }
             if let roadError = roadFetcher.lastError {
                 Text(roadError).foregroundStyle(.red).font(.footnote)
             }
         } header: {
-            Text("Nearby roads (OpenFreeMap)")
+            Text("Map data")
         } footer: {
-            Text("Tiles along the route are saved on the phone when it is calculated, so the ride works without signal. © OpenMapTiles © OpenStreetMap contributors, via OpenFreeMap.")
+            Text("Roads along the route are saved on the phone when it is calculated, so the ride works without signal. © OpenMapTiles © OpenStreetMap contributors, via OpenFreeMap.")
         }
     }
 

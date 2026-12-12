@@ -76,6 +76,7 @@ private:
     void removeAllSections();
     bool planEvictions(int bytesToFree, int insertedIndex, std::vector<int> &plan) const;
     void cacheSection(const std::shared_ptr<EncodedSection> &section);
+    std::vector<uint8_t> readSectionFreeingCache(int index);
 };
 
 }  // namespace board

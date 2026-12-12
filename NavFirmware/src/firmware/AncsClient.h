@@ -1,7 +1,8 @@
 // Reads the iPhone's notifications over the link the app already opened, from Apple's Notification Center Service
 // (ANCS): iOS shows it only on an encrypted (paired) link, and only when "Share System Notifications" is on for the
 // board. NimBLE calls back on its host task, where a blocking GATT call would deadlock, so discovery and the
-// attribute requests run on this class's own task and the callbacks only queue.
+// attribute requests run on this class's own task and the callbacks only queue. The same task sets up and drives the
+// phone's media service (MediaClient), so music costs no second task.
 #pragma once
 
 #include <atomic>
@@ -13,7 +14,11 @@
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 
+#include "../board/ESP32Core.h"
+
+class NimBLEClient;
 class NimBLERemoteCharacteristic;
+class MediaClient;
 
 // A notification added or removed on the phone; text fields are UTF-8 as iOS sent them, cut to fit.
 struct NotificationEvent {
@@ -43,8 +48,9 @@ class AncsClient {
 public:
     enum class State : uint8_t { NOT_PAIRED, DISCOVERING, NOT_SHARED, READY };
 
-    bool start();
-    // From the NimBLE host task: the link to the phone is now encrypted, so ANCS can be looked up.
+    // `mediaClient` is set up on every encrypted link, beside ANCS.
+    bool start(MediaClient &mediaClient);
+    // From the NimBLE host task: the link to the phone is now encrypted, so ANCS and AMS can be looked up.
     void requestSession(uint16_t connectionHandle);
     // From the NimBLE host task: the phone disconnected.
     void endSession();
@@ -54,6 +60,12 @@ public:
     // From the frame builder: presses one of the notification's buttons on the phone (positive: Answer, Call back;
     // negative: Decline, Clear). Does nothing unless ANCS is ready.
     void requestAction(uint32_t uid, bool isPositive);
+    // The phone's time, read from its Current Time Service once per paired link (before, or without, the app).
+    bool takeClock(board::PhoneClock &clock);
+    // The rider's 12/24-hour choice as the app last sent it; CTS does not say, so its clock uses this.
+    std::atomic<bool> uses24HourClock{true};
+    // From the frame builder: sends one AMS remote command (board::AmsId) to the phone's player.
+    void requestMediaCommand(uint8_t commandId);
     // Queues an event as if the phone had sent it (USB serial "N" command, to try the layout without a phone).
     void enqueueEvent(const NotificationEvent &event);
 
@@ -65,9 +77,9 @@ public:
 
 private:
     struct Command {
-        enum class Kind : uint8_t { START_SESSION, FETCH_ATTRIBUTES, PERFORM_ACTION } kind;
+        enum class Kind : uint8_t { START_SESSION, FETCH_ATTRIBUTES, PERFORM_ACTION, MEDIA_COMMAND } kind;
         uint16_t connectionHandle;
-        uint32_t uid;
+        uint32_t uid;  // MEDIA_COMMAND: the AMS command ID
         uint8_t category;
         uint8_t eventFlags;
         bool isPreExisting;
@@ -81,6 +93,7 @@ private:
     void startSession(uint16_t connectionHandle);
     void fetchAttributes(const Command &command);
     void performAction(const Command &command);
+    void readPhoneClock(NimBLEClient *client);
     void receiveNotificationSource(const uint8_t *bytes, size_t length);
     void receiveDataSource(const uint8_t *bytes, size_t length);
     // True when `response` holds the whole answer to the pending request; fills `pendingEvent`.
@@ -88,10 +101,14 @@ private:
 
     QueueHandle_t commandQueue = nullptr;
     QueueHandle_t eventQueue = nullptr;
+    QueueHandle_t clockQueue = nullptr;
+    // Cleared on disconnect: the time is read once per link (startSession runs again while sharing is off).
+    std::atomic<bool> isClockRead{false};
     // Given by the host task when a response is complete. Its own semaphore: NimBLE's blocking calls wait on the
     // task's notification value, so a task notification here would collide with them.
     SemaphoreHandle_t responseReady = nullptr;
     TaskHandle_t taskHandle = nullptr;
+    MediaClient *media = nullptr;
     // The link the last session ran on, to look again when sharing was off (the user may turn it on later).
     uint16_t sessionConnectionHandle = 0;
     NimBLERemoteCharacteristic *controlPoint = nullptr;

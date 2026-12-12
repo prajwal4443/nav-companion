@@ -18,7 +18,6 @@ final class NearbyRoadFetcher {
     static let maxDecodedTiles = 12
     nonisolated static let tileExpirySeconds: TimeInterval = 30 * 24 * 3600
 
-    var isEnabled = true
     private(set) var savedRouteTileCount = 0
     private(set) var routeTileCount = 0
     private(set) var isWorking = false
@@ -58,7 +57,6 @@ final class NearbyRoadFetcher {
         routeTiles = Set(corridorTiles)
         routeTileCount = corridorTiles.count
         savedRouteTileCount = corridorTiles.filter { FileManager.default.fileExists(atPath: buildCachePath(for: $0).path) }.count
-        guard isEnabled else { return }
         pendingJobs.removeAll { !$0.loadsIntoMemory }
         pendingJobs += corridorTiles.map { TileJob(tile: $0, loadsIntoMemory: false) }
         startWorkerIfNeeded()
@@ -66,7 +64,6 @@ final class NearbyRoadFetcher {
 
     /// Makes sure the tiles around the rider get decoded, ahead of any route prefetching.
     func requestMissingTiles(around position: GeoPoint, now: Date = Date()) {
-        guard isEnabled else { return }
         let neededTiles = MapTileGrid.findTilesCovering(center: position, radiusMeters: Self.coverageRadiusMeters)
         let urgentJobs = neededTiles
             .filter { roadsByTile[$0] == nil && (retryTimes[$0].map { now >= $0 } ?? true) }
@@ -77,9 +74,8 @@ final class NearbyRoadFetcher {
         startWorkerIfNeeded()
     }
 
-    /// Decoded roads around `position` (empty while tiles are still loading or when disabled).
+    /// Decoded roads around `position` (empty while tiles are still loading).
     func collectRoads(around position: GeoPoint) -> [NearbyRoad] {
-        guard isEnabled else { return [] }
         let neededTiles = MapTileGrid.findTilesCovering(center: position, radiusMeters: Self.coverageRadiusMeters)
         evictDecodedTiles(keeping: Set(neededTiles))
         return MapTileGrid.mergeRoads(fromTiles: neededTiles, cache: roadsByTile)

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <new>
 
 namespace board {
 
@@ -41,7 +42,7 @@ std::shared_ptr<EncodedSection> MapSectionStore::loadSection(int index) {
         sectionCache.push_back(section);
         return section;
     }
-    std::vector<uint8_t> encoded = storage.readSection(index);
+    std::vector<uint8_t> encoded = readSectionFreeingCache(index);
     SectionHeader header;
     size_t payloadLength = 0;
     // Storage was written from validated bytes; only the header is re-read (a damaged file would fail here).
@@ -56,6 +57,21 @@ std::shared_ptr<EncodedSection> MapSectionStore::loadSection(int index) {
     section->encoded = std::move(encoded);
     cacheSection(section);
     return section;
+}
+
+// A section is read into one block of its full size (up to ~17 KB). On a fragmented heap that block may not exist even
+// with plenty free in total; the cached sections are then let go, oldest first, until it fits. Without that, every
+// frame failed on the same read and the screen froze on the last frame drawn. Empty when it never fits: the frame is
+// drawn without this section.
+std::vector<uint8_t> MapSectionStore::readSectionFreeingCache(int index) {
+    for (;;) {
+        try {
+            return storage.readSection(index);
+        } catch (const std::bad_alloc &) {
+            if (sectionCache.empty()) return {};
+            sectionCache.erase(sectionCache.begin());
+        }
+    }
 }
 
 void MapSectionStore::cacheSection(const std::shared_ptr<EncodedSection> &section) {

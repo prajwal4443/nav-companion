@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cstring>
 
+#include "MediaClient.h"
+
 namespace {
 
 constexpr const char *ANCS_SERVICE_UUID = "7905F431-B5CE-4E99-A40F-4B1E122D00D0";
@@ -37,8 +39,12 @@ constexpr uint16_t MESSAGE_MAX_BYTES = sizeof(NotificationEvent::message) - 1;
 constexpr TickType_t RESPONSE_TIMEOUT_TICKS = pdMS_TO_TICKS(2000);
 // While sharing is off, ANCS is looked up again this often, so turning it on in Settings works without reconnecting.
 constexpr TickType_t NOT_SHARED_RETRY_TICKS = pdMS_TO_TICKS(10000);
-// Measured: discovery and subscribing leave ~3.2 KB of 5 KB unused.
-constexpr uint32_t TASK_STACK_BYTES = 3584;
+// Measured: ANCS and AMS discovery leave ~1.6 KB of 3.5 KB unused; reading the phone's clock needs a little more.
+constexpr uint32_t TASK_STACK_BYTES = 4096;
+// Bluetooth SIG Current Time Service: Current Time and Local Time Information.
+constexpr uint16_t CURRENT_TIME_SERVICE_UUID = 0x1805;
+constexpr uint16_t CURRENT_TIME_UUID = 0x2A2B;
+constexpr uint16_t LOCAL_TIME_INFORMATION_UUID = 0x2A0F;
 constexpr BaseType_t TASK_CORE = 0;
 // On subscribe iOS replays everything already in Notification Centre at once; each is fetched in turn.
 constexpr UBaseType_t COMMAND_QUEUE_LENGTH = 32;
@@ -57,11 +63,13 @@ void copyAttribute(char *field, size_t fieldSize, const uint8_t *value, size_t l
 
 }  // namespace
 
-bool AncsClient::start() {
+bool AncsClient::start(MediaClient &mediaClient) {
+    media = &mediaClient;
     commandQueue = xQueueCreate(COMMAND_QUEUE_LENGTH, sizeof(Command));
     eventQueue = xQueueCreate(EVENT_QUEUE_LENGTH, sizeof(NotificationEvent));
     responseReady = xSemaphoreCreateBinary();
-    if (commandQueue == nullptr || eventQueue == nullptr || responseReady == nullptr) return false;
+    clockQueue = xQueueCreate(1, sizeof(board::PhoneClock));
+    if (commandQueue == nullptr || eventQueue == nullptr || responseReady == nullptr || clockQueue == nullptr) return false;
     return xTaskCreatePinnedToCore(runTask, "ancs", TASK_STACK_BYTES, this, 1, &taskHandle, TASK_CORE) == pdPASS;
 }
 
@@ -72,6 +80,7 @@ void AncsClient::requestSession(uint16_t connectionHandle) {
 
 void AncsClient::endSession() {
     sessionNumber++;
+    isClockRead = false;
     isAwaitingResponse = false;
     state = State::NOT_PAIRED;
 }
@@ -94,6 +103,8 @@ void AncsClient::runTask(void *client) {
             ancsClient->startSession(command.connectionHandle);
         } else if (command.kind == Command::Kind::PERFORM_ACTION) {
             ancsClient->performAction(command);
+        } else if (command.kind == Command::Kind::MEDIA_COMMAND) {
+            ancsClient->media->sendCommand(static_cast<uint8_t>(command.uid));
         } else {
             ancsClient->fetchAttributes(command);
         }
@@ -121,7 +132,14 @@ void AncsClient::startSession(uint16_t connectionHandle) {
         notificationSource->subscribe(true, [this](NimBLERemoteCharacteristic *, uint8_t *bytes, size_t length, bool) {
             receiveNotificationSource(bytes, length);
         });
-    if (sessionNumber != startedSession) return;  // the phone left meanwhile
+    // Music needs no "Share System Notifications", so it is set up even when ANCS is not shared (once per link: this
+    // runs again every few seconds while sharing is off).
+    if (!media->isReady) media->startSession(client);
+    if (!isClockRead) readPhoneClock(client);
+    if (sessionNumber != startedSession) {  // the phone left meanwhile
+        media->endSession();
+        return;
+    }
     controlPoint = isSubscribed ? foundControlPoint : nullptr;
     state = isSubscribed ? State::READY : State::NOT_SHARED;
 }
@@ -161,6 +179,31 @@ void AncsClient::fetchAttributes(const Command &command) {
 void AncsClient::requestAction(uint32_t uid, bool isPositive) {
     if (commandQueue == nullptr) return;
     Command command{Command::Kind::PERFORM_ACTION, 0, uid, 0, 0, false, isPositive};
+    xQueueSend(commandQueue, &command, 0);
+}
+
+void AncsClient::readPhoneClock(NimBLEClient *client) {
+    isClockRead = true;
+    NimBLERemoteService *service = client == nullptr ? nullptr : client->getService(NimBLEUUID(CURRENT_TIME_SERVICE_UUID));
+    NimBLERemoteCharacteristic *currentTime =
+        service == nullptr ? nullptr : service->getCharacteristic(NimBLEUUID(CURRENT_TIME_UUID));
+    if (currentTime == nullptr) return;
+    NimBLEAttValue timeValue = currentTime->readValue();
+    std::optional<int32_t> utcOffsetSeconds;
+    if (NimBLERemoteCharacteristic *localTime = service->getCharacteristic(NimBLEUUID(LOCAL_TIME_INFORMATION_UUID))) {
+        NimBLEAttValue localTimeValue = localTime->readValue();
+        utcOffsetSeconds = board::PhoneClock::decodeUtcOffset(localTimeValue.data(), localTimeValue.size());
+    }
+    std::optional<board::PhoneClock> clock =
+        board::PhoneClock::decodeCurrentTime(timeValue.data(), timeValue.size(), utcOffsetSeconds, uses24HourClock);
+    if (clock) xQueueOverwrite(clockQueue, &*clock);
+}
+
+bool AncsClient::takeClock(board::PhoneClock &clock) { return xQueueReceive(clockQueue, &clock, 0) == pdTRUE; }
+
+void AncsClient::requestMediaCommand(uint8_t commandId) {
+    if (commandQueue == nullptr) return;
+    Command command{Command::Kind::MEDIA_COMMAND, 0, commandId, 0, 0, false, false};
     xQueueSend(commandQueue, &command, 0);
 }
 

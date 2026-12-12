@@ -60,6 +60,7 @@ struct ContentView: View {
         .onAppear {
             session.locationAndSim.startLocationUpdates()
             session.bleManager.activate()
+            session.phoneStatusReporter.start()
         }
         .onChange(of: scenePhase) {
             // GPS runs in the background only during navigation; otherwise it stops when the app is not visible.
@@ -246,7 +247,6 @@ struct ContentView: View {
                         systemName: session.spokenGuidance.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
                         action: { session.spokenGuidance.isMuted.toggle() }
                     )
-                    RoundIconButton(systemName: "gearshape.fill", action: { isSettingsPresented = true })
                 }
             }
             .padding(.horizontal, 14)

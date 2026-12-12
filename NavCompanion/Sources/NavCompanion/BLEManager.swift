@@ -6,19 +6,24 @@ import CoreBluetooth
 @MainActor
 @Observable
 final class BLEManager: NSObject {
-    static let serviceUUID = CBUUID(string: "12345678-1234-1234-1234-1234567890AB")
-    static let characteristicUUID = CBUUID(string: "87654321-4321-4321-4321-BA0987654321")
+    static let serviceUUID = CBUUID(string: "587C9166-9DA8-43DC-8BBD-4DA9A9897193")
+    static let characteristicUUID = CBUUID(string: "88D963F5-DDFA-4215-B30B-841BDE64755E")
     /// Map-pack chunks, phone → ESP32 (write without response). Optional: older firmware may not have it.
-    static let mapChunkCharacteristicUUID = CBUUID(string: "87654322-4321-4321-4321-BA0987654321")
+    static let mapChunkCharacteristicUUID = CBUUID(string: "4A1AB872-568D-4F51-8037-9A97A388D284")
     /// Which map sections the ESP32 holds, ESP32 → phone (notify).
-    static let statusCharacteristicUUID = CBUUID(string: "87654323-4321-4321-4321-BA0987654321")
+    static let statusCharacteristicUUID = CBUUID(string: "654DF2F3-B17D-411E-8CA5-7956899900CE")
     /// The phone's clock, phone → ESP32 once per connect, for the board's home screen. Optional: older firmware lacks it.
-    static let clockCharacteristicUUID = CBUUID(string: "87654324-4321-4321-4321-BA0987654321")
+    static let clockCharacteristicUUID = CBUUID(string: "0C31E335-FD3C-4967-BFF6-607214EF532A")
     /// Notification apps, both ways: the phone writes the apps it blocks, the board notifies the apps it has seen
     /// notifications from (newline-separated bundle identifiers). The board pairs with the phone to read iOS's
     /// notifications, and iOS caches a paired board's characteristics: one paired before this existed needs
     /// "Forget This Device" and pairing again.
-    static let notificationAppsCharacteristicUUID = CBUUID(string: "87654325-4321-4321-4321-BA0987654321")
+    static let notificationAppsCharacteristicUUID = CBUUID(string: "08A01A65-E402-4C9A-99AF-EB54F9C89C58")
+    /// Board control, both ways (BoardControl): the phone writes its status and firmware-update commands; the board
+    /// serves its firmware's MD5 (read) and notifies update progress.
+    static let controlCharacteristicUUID = CBUUID(string: "88B0CFF8-F7B5-451D-BC27-BE4816FA94E2")
+    /// Firmware-image chunks during an update, phone → board (write without response).
+    static let firmwareDataCharacteristicUUID = CBUUID(string: "39DF647A-7EA3-485D-AB93-D318C2E3EFA1")
 
     enum LinkState: String {
         case idle = "Idle"
@@ -55,12 +60,22 @@ final class BLEManager: NSObject {
     private(set) var hasNotificationAppsChannel = false
     /// Called when iOS has room again for a write without response (after `isReadyForMapChunk` was false).
     @ObservationIgnored var onReadyForMapChunk: (() -> Void)?
+    /// The same, for firmware chunks during an update.
+    @ObservationIgnored var onReadyForFirmwareChunk: (() -> Void)?
+    /// Called with each FIRMWARE_STATUS the board notifies.
+    @ObservationIgnored var onFirmwareStatus: ((BoardFirmwareStatus) -> Void)?
+    /// Called once the control channel is usable on a new connection (the phone status goes out then).
+    @ObservationIgnored var onControlChannelReady: (() -> Void)?
+    /// MD5 of the firmware the connected board runs (nil before it is read, or on firmware without the control channel).
+    private(set) var boardFirmwareMD5: String?
 
     private var centralManager: CBCentralManager?
     private var targetPeripheral: CBPeripheral?
     private var writeCharacteristic: CBCharacteristic?
     private var mapChunkCharacteristic: CBCharacteristic?
     private var notificationAppsCharacteristic: CBCharacteristic?
+    private var controlCharacteristic: CBCharacteristic?
+    private var firmwareDataCharacteristic: CBCharacteristic?
     private var sendRateMeter = RateMeter()
 
     /// Creates the central manager (this is when iOS asks for Bluetooth permission).
@@ -123,6 +138,28 @@ final class BLEManager: NSObject {
         return true
     }
 
+    var isControlChannelReady: Bool {
+        linkState == .ready && controlCharacteristic != nil
+    }
+
+    /// Writes one board-control message (with response, so they arrive in order).
+    func sendControlMessage(_ message: Data) {
+        guard isControlChannelReady, let peripheral = targetPeripheral, let controlCharacteristic else { return }
+        peripheral.writeValue(message, for: controlCharacteristic, type: .withResponse)
+    }
+
+    /// True when a firmware chunk written now would be accepted by iOS rather than dropped.
+    var isReadyForFirmwareChunk: Bool {
+        isControlChannelReady && firmwareDataCharacteristic != nil && targetPeripheral?.canSendWriteWithoutResponse == true
+    }
+
+    /// Writes one firmware chunk without response; false when iOS has no room right now (sent again later).
+    func sendFirmwareChunk(_ chunk: Data) -> Bool {
+        guard isReadyForFirmwareChunk, let peripheral = targetPeripheral, let firmwareDataCharacteristic else { return false }
+        peripheral.writeValue(chunk, for: firmwareDataCharacteristic, type: .withoutResponse)
+        return true
+    }
+
     func isNotificationAppAllowed(_ bundleIdentifier: String) -> Bool {
         notificationAppChoices[bundleIdentifier] ?? isUnlistedAppAllowed
     }
@@ -174,6 +211,16 @@ final class BLEManager: NSObject {
         peripheral.writeValue(rules.prefix(512), for: characteristic, type: .withResponse)
     }
 
+    /// BOARD_INFO (its firmware's MD5) or FIRMWARE_STATUS, told apart by the first byte.
+    private func receiveControlMessage(_ message: Data) {
+        let bytes = [UInt8](message)
+        if bytes.first == BoardControl.boardInfo {
+            boardFirmwareMD5 = String(decoding: bytes.dropFirst(), as: UTF8.self)
+        } else if let status = BoardFirmwareStatus.decodeStatus(bytes) {
+            onFirmwareStatus?(status)
+        }
+    }
+
     private func recordNotificationApps(_ listBytes: Data) {
         let reportedApps = String(decoding: listBytes, as: UTF8.self).split(separator: "\n").map(String.init)
         let mergedApps = Set(knownNotificationApps).union(reportedApps).sorted()
@@ -186,6 +233,9 @@ final class BLEManager: NSObject {
         writeCharacteristic = nil
         mapChunkCharacteristic = nil
         notificationAppsCharacteristic = nil
+        controlCharacteristic = nil
+        firmwareDataCharacteristic = nil
+        boardFirmwareMD5 = nil
         hasNotificationAppsChannel = false
         latestStatus = nil
     }
@@ -257,7 +307,8 @@ final class BLEManager: NSObject {
         }
         peripheral.discoverCharacteristics(
             [Self.characteristicUUID, Self.mapChunkCharacteristicUUID, Self.statusCharacteristicUUID,
-             Self.clockCharacteristicUUID, Self.notificationAppsCharacteristicUUID],
+             Self.clockCharacteristicUUID, Self.notificationAppsCharacteristicUUID, Self.controlCharacteristicUUID,
+             Self.firmwareDataCharacteristicUUID],
             for: service
         )
     }
@@ -286,9 +337,16 @@ final class BLEManager: NSObject {
             peripheral.readValue(for: notificationAppsCharacteristic)
             sendNotificationAppRules()
         }
+        controlCharacteristic = service.characteristics?.first { $0.uuid == Self.controlCharacteristicUUID }
+        firmwareDataCharacteristic = service.characteristics?.first { $0.uuid == Self.firmwareDataCharacteristicUUID }
+        if let controlCharacteristic {
+            peripheral.setNotifyValue(true, for: controlCharacteristic)
+            peripheral.readValue(for: controlCharacteristic)
+        }
         maxWithoutResponseLength = peripheral.maximumWriteValueLength(for: .withoutResponse)
         lastError = nil
         linkState = .ready
+        if controlCharacteristic != nil { onControlChannelReady?() }
     }
 
     /// Board clock layout, little-endian: unix seconds i64, UTC offset seconds i32, uses 24-hour clock u8.
@@ -347,6 +405,10 @@ extension BLEManager: @preconcurrency CBPeripheralDelegate {
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        if characteristic.uuid == Self.controlCharacteristicUUID, error == nil, let message = characteristic.value {
+            receiveControlMessage(message)
+            return
+        }
         if characteristic.uuid == Self.notificationAppsCharacteristicUUID, error == nil, let listBytes = characteristic.value {
             recordNotificationApps(listBytes)
             return
@@ -360,6 +422,7 @@ extension BLEManager: @preconcurrency CBPeripheralDelegate {
 
     func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
         onReadyForMapChunk?()
+        onReadyForFirmwareChunk?()
     }
 
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {

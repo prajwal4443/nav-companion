@@ -28,3 +28,9 @@ App: `cd NavCompanion && xtool dev build`; install with `bin/install-ios-wifi.sh
 
 Notifications need the board paired with the iPhone and "Share System Notifications" turned on for it in
 iPhone Settings > Bluetooth.
+
+## Licence
+
+[PolyForm Noncommercial 1.0.0](LICENSE.md): free to use, change and share for personal, hobby, research and
+educational use; not for commercial use. For a commercial licence, contact the author. The firmware's font glyphs
+keep their own licence ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).

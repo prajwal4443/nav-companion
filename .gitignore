@@ -2,6 +2,8 @@
 /*
 !/.gitignore
 !/README.md
+!/LICENSE.md
+!/THIRD_PARTY_NOTICES.md
 !/NavCompanion/
 !/NavFirmware/
 !/bin/
@@ -14,3 +16,6 @@
 /NavFirmware/arduino-user/
 /NavFirmware/build/
 __pycache__/
+
+# Built by NavFirmware/build.sh
+/NavCompanion/Sources/NavCompanion/Firmware/*.bin
