@@ -121,7 +121,8 @@ DrawList buildDrawList(ESP32Core &core, double nowSeconds, const DisplayProfile 
 // Acts on a touch, against the layout buildDrawList draws. A ringing call's screen takes every touch (tap Decline
 // / Answer, swipe sideways to hide it). Otherwise: tap the banner to open it, swipe it sideways to put it away; swipe
 // down from the top edge for the list, whose header switches between Notifications and Calls (X closes); tap a row to
-// open it, swipe it sideways to remove it, "Clear all" at the bottom left; swipe up from the bottom to close.
+// open it, swipe it sideways to remove it, "Clear all" at the bottom left; swipe up from the bottom to close. On the
+// home screen a tap above the music card opens the recent places; a tap on one starts the route to it.
 void handleGesture(ESP32Core &core, const TouchGesture &gesture, double nowSeconds, const DisplayProfile &profile);
 
 double estimateTextWidth(const std::string &text, int size);

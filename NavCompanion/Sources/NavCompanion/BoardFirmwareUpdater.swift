@@ -10,6 +10,10 @@ enum BoardControl {
     /// Day percent u8, night percent u8 (0 = no night dimming), sunrise and sunset as local minutes u16 little-endian.
     /// The board raises levels below 10%.
     static let brightness: UInt8 = 0x02
+    /// One recent destination for the board's list: index, count, title, 0, subtitle (UTF-8).
+    static let recentPlace: UInt8 = 0x03
+    /// Why the route to a place tapped on the board did not start (UTF-8).
+    static let routeFailed: UInt8 = 0x04
     /// Image size u32 little-endian, then its MD5 as 32 lowercase hex characters.
     static let firmwareBegin: UInt8 = 0x10
     static let firmwareAbort: UInt8 = 0x12
@@ -17,6 +21,11 @@ enum BoardControl {
     static let boardInfo: UInt8 = 0x81
     /// state u8, error u8, next offset the board needs u32.
     static let firmwareStatus: UInt8 = 0x82
+    /// The rider tapped a recent place on the board: its index in the list sent last.
+    static let recentPlaceChosen: UInt8 = 0x83
+    /// The board takes control messages up to this long, and lists this many recent places.
+    static let maxMessageBytes = 100
+    static let maxRecentPlaces = 5
 }
 
 /// Where the board's update stands, as it notified it.

@@ -76,6 +76,10 @@ final class BLEManager: NSObject {
     @ObservationIgnored var onFirmwareStatus: ((BoardFirmwareStatus) -> Void)?
     /// Called once the control channel is usable on a new connection (the phone status goes out then).
     @ObservationIgnored var onControlChannelReady: (() -> Void)?
+    /// Called with the place the rider tapped in the board's recent-places list.
+    @ObservationIgnored var onRecentPlaceChosen: ((RecentPlace) -> Void)?
+    /// The recent places the board shows, in its order; sent on every connect and whenever they change.
+    @ObservationIgnored private var boardRecentPlaces: [RecentPlace] = []
     /// MD5 of the firmware the connected board runs (nil before it is read, or on firmware without the control channel).
     private(set) var boardFirmwareMD5: String?
 
@@ -88,10 +92,16 @@ final class BLEManager: NSObject {
     private var firmwareDataCharacteristic: CBCharacteristic?
     private var sendRateMeter = RateMeter()
 
-    /// Creates the central manager (this is when iOS asks for Bluetooth permission).
+    /// iOS keeps the board's connection for this app while it is closed, and starts the app in the background
+    /// when the board sends something (a tapped recent place). Not after the rider swipes the app away.
+    static let restoreIdentifier = "NavCompanionBoard"
+
+    /// Creates the central manager (this is when iOS asks for Bluetooth permission). Called at launch, so a
+    /// background launch by iOS gets its connection back.
     func activate() {
         guard centralManager == nil else { return }
-        centralManager = CBCentralManager(delegate: self, queue: nil)
+        centralManager = CBCentralManager(
+            delegate: self, queue: nil, options: [CBCentralManagerOptionRestoreIdentifierKey: Self.restoreIdentifier])
     }
 
     /// Writes one packet. Without-response when it fits the negotiated MTU, otherwise with-response (long write).
@@ -256,11 +266,61 @@ final class BLEManager: NSObject {
         peripheral.writeValue(rules.prefix(512), for: characteristic, type: .withResponse)
     }
 
-    /// BOARD_INFO (its firmware's MD5) or FIRMWARE_STATUS, told apart by the first byte.
+    /// The board's recent-places list; sent now when connected, otherwise on the next connect.
+    func setBoardRecentPlaces(_ places: [RecentPlace]) {
+        let shownPlaces = Array(places.prefix(BoardControl.maxRecentPlaces))
+        guard shownPlaces != boardRecentPlaces else { return }
+        boardRecentPlaces = shownPlaces
+        sendRecentPlaces()
+    }
+
+    /// Tells the board why the route to a tapped place did not start.
+    func sendRouteFailure(_ reason: String) {
+        var message = Data([BoardControl.routeFailed])
+        message.append(contentsOf: Self.convertToBoardText(reason, maxBytes: BoardControl.maxMessageBytes - 1))
+        sendControlMessage(message)
+    }
+
+    /// RECENT_PLACE per place: kind, index, count, title, 0, subtitle; a lone message with count 0 for none.
+    private func sendRecentPlaces() {
+        guard isControlChannelReady else { return }
+        let count = UInt8(boardRecentPlaces.count)
+        guard count > 0 else {
+            sendControlMessage(Data([BoardControl.recentPlace, 0, 0]))
+            return
+        }
+        for (index, place) in boardRecentPlaces.enumerated() {
+            var message = Data([BoardControl.recentPlace, UInt8(index), count])
+            let title = Self.convertToBoardText(place.title, maxBytes: 60)
+            message.append(contentsOf: title)
+            message.append(0)
+            let subtitleRoom = BoardControl.maxMessageBytes - message.count
+            message.append(contentsOf: Self.convertToBoardText(place.subtitle, maxBytes: subtitleRoom))
+            sendControlMessage(message)
+        }
+    }
+
+    /// The board's fonts are ASCII only: other scripts are spelled in Latin letters ("ಬೆಂಗಳೂರು" -> "bengaluru"),
+    /// cut to `maxBytes` of UTF-8 (the board replaces anything still outside ASCII).
+    static func convertToBoardText(_ text: String, maxBytes: Int) -> [UInt8] {
+        let latinText = text.applyingTransform(.toLatin, reverse: false) ?? text
+        var boardText = latinText.applyingTransform(.stripDiacritics, reverse: false) ?? latinText
+        while boardText.utf8.count > maxBytes { boardText.removeLast() }
+        return Array(boardText.utf8)
+    }
+
+    /// BOARD_INFO (its firmware's MD5), RECENT_PLACE_CHOSEN or FIRMWARE_STATUS, told apart by the first byte.
     private func receiveControlMessage(_ message: Data) {
         let bytes = [UInt8](message)
         if bytes.first == BoardControl.boardInfo {
             boardFirmwareMD5 = String(decoding: bytes.dropFirst(), as: UTF8.self)
+        } else if bytes.first == BoardControl.recentPlaceChosen {
+            // The index is into the list the board was sent last, which is this one (the board gets every change).
+            guard bytes.count == 2, boardRecentPlaces.indices.contains(Int(bytes[1])) else {
+                sendRouteFailure("That place is no longer in the list")
+                return
+            }
+            onRecentPlaceChosen?(boardRecentPlaces[Int(bytes[1])])
         } else if let status = BoardFirmwareStatus.decodeStatus(bytes) {
             onFirmwareStatus?(status)
         }
@@ -312,6 +372,17 @@ final class BLEManager: NSObject {
     private func handleStateChange(_ state: CBManagerState) {
         switch state {
         case .poweredOn:
+            if let restoredPeripheral = targetPeripheral {
+                // Restored by iOS after it closed the app: carry on with the board it kept.
+                if restoredPeripheral.state == .connected {
+                    linkState = .discovering
+                    restoredPeripheral.discoverServices([Self.serviceUUID])
+                } else {
+                    linkState = .reconnecting
+                    centralManager?.connect(restoredPeripheral)
+                }
+                return
+            }
             let alreadyConnected = centralManager?.retrieveConnectedPeripherals(withServices: [Self.serviceUUID]) ?? []
             if let peripheral = alreadyConnected.first {
                 connectPeripheral(peripheral)
@@ -393,6 +464,7 @@ final class BLEManager: NSObject {
         linkState = .ready
         if controlCharacteristic != nil {
             sendBacklightSchedule()
+            sendRecentPlaces()
             onControlChannelReady?()
         }
     }
@@ -410,6 +482,16 @@ final class BLEManager: NSObject {
 
 // Created with queue: nil, so all central and peripheral callbacks arrive on the main queue.
 extension BLEManager: @preconcurrency CBCentralManagerDelegate {
+    /// iOS started the app in the background for the board: the board it was connected to (or connecting to) comes back
+    /// here, before centralManagerDidUpdateState.
+    func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
+        let restoredPeripherals = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] ?? []
+        guard let peripheral = restoredPeripherals.first else { return }
+        targetPeripheral = peripheral
+        peripheralName = peripheral.name
+        peripheral.delegate = self
+    }
+
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         let state = central.state
         handleStateChange(state)

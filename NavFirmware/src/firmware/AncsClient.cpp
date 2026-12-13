@@ -231,9 +231,14 @@ void AncsClient::receiveNotificationSource(const uint8_t *bytes, size_t length) 
         if (xQueueSend(eventQueue, &removal, 0) != pdTRUE) droppedCount++;
         return;
     }
-    // Added, or modified (iOS re-sends a changed one, such as a grouped thread). Pre-existing ones are replayed on every
-    // connect and fill the board's list without a banner. Silent ones are kept: under a Focus mode every one is silent.
+    // Added, or modified (iOS re-sends a changed one, such as a grouped thread). Silent ones are kept: under a Focus
+    // mode every one is silent.
     if (eventId != EVENT_ADDED && eventId != EVENT_MODIFIED) return;
+    // iOS replays what is already on the phone on every connect (and so after every board restart): the board shows
+    // only fresh ones, apart from a call still ringing or in progress.
+    uint8_t category = bytes[2];
+    bool isCallNow = category == NotificationEvent::CATEGORY_INCOMING_CALL || category == NotificationEvent::CATEGORY_ACTIVE_CALL;
+    if ((eventFlags & FLAG_PRE_EXISTING) != 0 && !isCallNow) return;
     Command command{Command::Kind::FETCH_ATTRIBUTES, 0, uid, bytes[2], eventFlags,
                     eventId == EVENT_MODIFIED || (eventFlags & FLAG_PRE_EXISTING) != 0, false};
     if (xQueueSend(commandQueue, &command, 0) != pdTRUE) droppedCount++;

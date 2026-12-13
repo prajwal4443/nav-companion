@@ -1642,6 +1642,35 @@ DrawList buildPhoneStatusRow(const PhoneStatus &status, const DisplayProfile &pr
     return commands;
 }
 
+// The recent destinations, opened by a tap on the home screen: a tap on a row starts the route to it.
+DrawList buildRecentPlacesList(const RecentPlaces &recentPlaces, bool isPhoneConnected, const DisplayProfile &profile) {
+    int scale = profile.scale;
+    int textLeft = 8 * scale;
+    int textWidth = profile.width - 16 * scale;
+    DrawList commands;
+    commands.push_back(makeFillRect(0, 0, profile.width, LIST_HEADER_HEIGHT * scale, ESP32Palette::NOTIFICATION_CARD, 0));
+    commands.push_back(makeLeftAlignedText("Recent places", textLeft, 10 * scale, textWidth, 7 * scale, ESP32Palette::WHITE));
+    commands.push_back(makeText("X", {profile.width - 10 * scale, 10 * scale}, 7 * scale, ESP32Palette::GREY, 0));
+    const std::vector<RecentPlaces::Place> &places = recentPlaces.listPlaces();
+    if (!isPhoneConnected || places.empty()) {
+        int centerY = profile.height / 2;
+        commands.push_back(makeText(isPhoneConnected ? "No recent places" : "Phone not connected",
+                                    {profile.width / 2, centerY}, 7 * scale, ESP32Palette::GREY, 0));
+        commands.push_back(makeText(isPhoneConnected ? "Search one in the app" : "Open NavCompanion on the phone",
+                                    {profile.width / 2, centerY + 12 * scale}, 6 * scale, ESP32Palette::GREY, 0));
+        return commands;
+    }
+    for (size_t row = 0; row < places.size(); row++) {
+        int rowTop = (LIST_HEADER_HEIGHT + static_cast<int>(row) * LIST_ROW_HEIGHT) * scale;
+        commands.push_back(makeLeftAlignedText(fitOneLine(places[row].title, textWidth, 8 * scale), textLeft,
+                                               rowTop + 8 * scale, textWidth, 8 * scale, ESP32Palette::WHITE));
+        commands.push_back(makeLeftAlignedText(fitOneLine(places[row].subtitle, textWidth, 6 * scale), textLeft,
+                                               rowTop + 17 * scale, textWidth, 6 * scale, ESP32Palette::GREY));
+        commands.push_back(makeFillRect(textLeft, rowTop + LIST_ROW_HEIGHT * scale - 1, textWidth, 1, ESP32Palette::DIVIDER, 0));
+    }
+    return commands;
+}
+
 // While an update is written: only its progress (the map and notifications wait).
 DrawList buildFirmwareUpdateScreen(const FirmwareUpdateView &update, const DisplayProfile &profile) {
     int scale = profile.scale;
@@ -1696,7 +1725,14 @@ DrawList buildHomeScreen(const ESP32Core &core, double nowSeconds, const Display
     if (core.phoneStatus) appendCommands(commands, buildPhoneStatusRow(*core.phoneStatus, profile));
     if (core.mediaPlayer.hasTrack()) appendCommands(commands, buildMediaCard(core.mediaPlayer, nowSeconds, profile));
     bool isConnected = core.isPhoneConnected;
-    if (isConnected && core.hasPairingFailed) {
+    std::string routeProgress = core.recentPlaces.describeProgress(nowSeconds);
+    if (!routeProgress.empty()) {
+        int textWidth = profile.width - 8 * scale;
+        commands.push_back(makeText(fitOneLine(routeProgress, textWidth, 7 * scale), {centerX, profile.height - 10 * scale},
+                                    7 * scale,
+                                    core.recentPlaces.hasFailed(nowSeconds) ? ESP32Palette::POI_DOT : ESP32Palette::ETA_GREEN,
+                                    0));
+    } else if (isConnected && core.hasPairingFailed) {
         // Notifications need pairing; the usual cure is a fresh pairing from the phone's side.
         commands.push_back(makeText("Not paired: no notifications", {centerX, profile.height - 20 * scale}, 6 * scale,
                                     ESP32Palette::POI_DOT, 0));
@@ -1753,6 +1789,11 @@ DrawList buildDrawList(ESP32Core &core, double nowSeconds, const DisplayProfile 
     const PhoneNotification *detail = notificationCenter.findDetail();
     if (notificationView == NotificationCenter::View::DETAIL && detail != nullptr) {
         appendCommands(commands, buildNotificationDetail(*detail, core.uses24HourClock(), profile));
+        return commands;
+    }
+    if (!core.isNavigating(nowSeconds) && core.recentPlaces.isListShown(nowSeconds)) {
+        appendCommands(commands, buildRecentPlacesList(core.recentPlaces, core.isPhoneConnected, profile));
+        appendNotificationBanner(commands, core, nowSeconds, profile);
         return commands;
     }
     if (!core.isNavigating(nowSeconds)) {
@@ -1894,6 +1935,28 @@ bool handleMediaGesture(ESP32Core &core, const TouchGesture &gesture, double now
     return true;
 }
 
+// The recent-places list: a tap on a row starts the route to it, on the header closes the list; a swipe up closes it.
+void handleRecentPlacesGesture(ESP32Core &core, const TouchGesture &gesture, double nowSeconds, const DisplayProfile &profile) {
+    RecentPlaces &recentPlaces = core.recentPlaces;
+    if (gesture.kind == TouchGesture::Kind::SWIPE_UP) {
+        recentPlaces.closeList();
+        return;
+    }
+    if (gesture.kind != TouchGesture::Kind::TAP) return;
+    int scale = profile.scale;
+    int headerBottom = LIST_HEADER_HEIGHT * scale;
+    if (gesture.startY < headerBottom) {
+        recentPlaces.closeList();
+        return;
+    }
+    size_t row = static_cast<size_t>((gesture.startY - headerBottom) / (LIST_ROW_HEIGHT * scale));
+    if (core.isPhoneConnected && row < recentPlaces.listPlaces().size()) {
+        recentPlaces.choosePlace(row, nowSeconds);
+    } else {
+        recentPlaces.openList(nowSeconds);  // a tap below the rows keeps the list open a while longer
+    }
+}
+
 // One call: its Call back button presses iOS's action; a tap elsewhere or a swipe up goes back; sideways removes it.
 void handleCallDetailGesture(ESP32Core &core, const TouchGesture &gesture, double nowSeconds, const DisplayProfile &profile) {
     NotificationCenter &center = core.notificationCenter;
@@ -1953,16 +2016,27 @@ void handleGesture(ESP32Core &core, const TouchGesture &gesture, double nowSecon
                 return;
             }
             if (gesture.kind == TouchGesture::Kind::SWIPE_DOWN && gesture.startY < PULL_DOWN_EDGE * profile.scale) {
+                core.recentPlaces.closeList();
                 center.openList(nowSeconds);
                 return;
             }
+            const PhoneNotification *banner = center.findBanner(nowSeconds);
+            bool isOnBanner = banner != nullptr && gesture.startY < profile.calculateBannerHeight();
+            bool isOnHomeScreen = !core.isNavigating(nowSeconds);
+            if (isOnHomeScreen && !isOnBanner && core.recentPlaces.isListShown(nowSeconds)) {
+                handleRecentPlacesGesture(core, gesture, nowSeconds, profile);
+                return;
+            }
             if (handleMediaGesture(core, gesture, nowSeconds, profile)) return;
-            if (const PhoneNotification *banner = center.findBanner(nowSeconds)) {
-                if (gesture.startY >= profile.calculateBannerHeight()) return;
+            if (isOnBanner) {
                 if (isTap) center.openDetail(banner->uid, nowSeconds);
                 // Swiping it left or right puts it away; it stays in the list.
                 if (gesture.kind == TouchGesture::Kind::SWIPE_SIDEWAYS) center.dismissBanner();
+                return;
             }
+            // The home screen above the music card (all of it without music) opens the recent places.
+            int recentPlacesBottom = core.mediaPlayer.hasTrack() ? MEDIA_CARD_TOP * profile.scale : profile.height;
+            if (isOnHomeScreen && isTap && gesture.startY < recentPlacesBottom) core.recentPlaces.openList(nowSeconds);
             return;
     }
 }

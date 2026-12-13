@@ -14,6 +14,7 @@
 #include "CallLog.h"
 #include "MediaPlayer.h"
 #include "NotificationCenter.h"
+#include "RecentPlaces.h"
 
 namespace board {
 
@@ -82,13 +83,18 @@ struct PhoneClock {
 };
 
 // Messages on the board-control characteristic; the first byte says which. Phone -> board: PHONE_STATUS, BRIGHTNESS,
-// FIRMWARE_BEGIN and FIRMWARE_ABORT (the image itself goes on the firmware-data characteristic, and the board finishes
-// on its own at the last byte). Board -> phone (read, notify): BOARD_INFO and FIRMWARE_STATUS.
+// RECENT_PLACE, ROUTE_FAILED, FIRMWARE_BEGIN and FIRMWARE_ABORT (the image itself goes on the firmware-data
+// characteristic, and the board finishes on its own at the last byte). Board -> phone (read, notify): BOARD_INFO,
+// FIRMWARE_STATUS and RECENT_PLACE_CHOSEN.
 namespace BoardControl {
 constexpr uint8_t PHONE_STATUS = 0x01;
 // The backlight (board::BacklightSchedule): day percent u8, night percent u8 (0 = no night dimming), sunrise and
 // sunset as local minutes of the day, u16 little-endian each.
 constexpr uint8_t BRIGHTNESS = 0x02;
+// One of the app's recent destinations (board::RecentPlaces::receivePlace): index u8, count u8, title, 0, subtitle.
+constexpr uint8_t RECENT_PLACE = 0x03;
+// The route to a place the rider tapped could not start: the reason, UTF-8.
+constexpr uint8_t ROUTE_FAILED = 0x04;
 // size u32, then the image's MD5 as 32 lowercase hex characters.
 constexpr uint8_t FIRMWARE_BEGIN = 0x10;
 constexpr uint8_t FIRMWARE_ABORT = 0x12;
@@ -96,7 +102,9 @@ constexpr uint8_t FIRMWARE_ABORT = 0x12;
 constexpr uint8_t BOARD_INFO = 0x81;
 // state u8, error u8, next offset the board needs u32.
 constexpr uint8_t FIRMWARE_STATUS = 0x82;
-constexpr size_t MAX_MESSAGE_BYTES = 40;
+// The rider tapped a recent place: its index u8 in the list the app sent last.
+constexpr uint8_t RECENT_PLACE_CHOSEN = 0x83;
+constexpr size_t MAX_MESSAGE_BYTES = 100;
 }  // namespace BoardControl
 
 // The phone's battery and network, sent by the app now and then, little-endian after the PHONE_STATUS byte:
@@ -183,6 +191,7 @@ public:
     NotificationCenter notificationCenter;
     CallLog callLog;
     MediaPlayer mediaPlayer;
+    RecentPlaces recentPlaces;
     // Set by the firmware from the app's PHONE_STATUS messages; empty when not connected.
     std::optional<PhoneStatus> phoneStatus;
     // Set by the firmware while an update is written: the screen then shows only its progress.

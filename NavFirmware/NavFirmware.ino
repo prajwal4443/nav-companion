@@ -180,6 +180,10 @@ void receiveControlMessages() {
                 backlightSchedule = *schedule;
                 savedSettings.putBytes("backlight", controlMessage.bytes, controlMessage.length);
             }
+        } else if (kind == board::BoardControl::RECENT_PLACE) {
+            core->recentPlaces.receivePlace(controlMessage.bytes, controlMessage.length);
+        } else if (kind == board::BoardControl::ROUTE_FAILED) {
+            core->recentPlaces.receiveRouteFailure(controlMessage.bytes, controlMessage.length, readClockSeconds());
         } else if (kind == board::BoardControl::FIRMWARE_BEGIN) {
             firmwareUpdater.beginUpdate(controlMessage.bytes, controlMessage.length, core->isNavigating(readClockSeconds()));
             reportFirmwareStatus();
@@ -225,7 +229,9 @@ void rollBackUnconfirmedFirmware() {
 
 void receiveQueuedWrites() {
     while (bleLink.takeLivePacket(incomingWrite)) {
-        if (!core->receiveLivePacket(incomingWrite.bytes, incomingWrite.length, readClockSeconds())) {
+        if (core->receiveLivePacket(incomingWrite.bytes, incomingWrite.length, readClockSeconds())) {
+            core->recentPlaces.finishStarting();
+        } else {
             builderStats.rejectedPacketCount++;
         }
     }
@@ -315,6 +321,11 @@ void receiveQueuedWrites() {
         Serial.printf("touch: %s from %d,%d to %d,%d\n", GESTURE_NAMES[static_cast<int>(gesture.kind)], gesture.startX,
                       gesture.startY, gesture.endX, gesture.endY);
         board::ESP32Renderer::handleGesture(*core, gesture, readClockSeconds(), board::DisplayProfile::ILI9341_2_8);
+    }
+    uint8_t chosenPlace = 0;
+    while (core->recentPlaces.takeChoice(chosenPlace)) {
+        Serial.printf("recent places: starting the route to place %u\n", static_cast<unsigned>(chosenPlace));
+        bleLink.notifyControl({board::BoardControl::RECENT_PLACE_CHOSEN, chosenPlace});
     }
     board::CallAction callAction;
     while (core->callLog.takeAction(callAction)) {

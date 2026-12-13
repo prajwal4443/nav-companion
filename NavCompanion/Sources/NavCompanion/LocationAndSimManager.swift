@@ -30,9 +30,12 @@ final class LocationAndSimManager: NSObject {
     }
 
     /// Starts GPS for the app while it is on screen. Background updates stay off unless navigating.
+    /// "Always" is asked for (iOS asks the rider once) so a tap on the board can start a ride while the app is closed.
     func startLocationUpdates() {
         if authorizationStatus == .notDetermined {
             locationManager.requestWhenInUseAuthorization()
+        } else if authorizationStatus == .authorizedWhenInUse {
+            locationManager.requestAlwaysAuthorization()
         }
         locationManager.startUpdatingLocation()
     }

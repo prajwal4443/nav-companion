@@ -14,7 +14,8 @@ struct ContentView: View {
     @Bindable var session: NavigationSession
     @Environment(\.scenePhase) private var scenePhase
 
-    @State private var recentPlaces = RecentPlacesStore()
+    /// The board trip the map already shows, so it is taken over once.
+    @State private var shownBoardTripID: UUID?
     /// nil = "Your location".
     @State private var startPlace: ChosenPlace?
     @State private var destinationPlace: ChosenPlace?
@@ -49,7 +50,7 @@ struct ContentView: View {
             DestinationSearchView(
                 title: target == .start ? "Choose start" : "Choose destination",
                 offersCurrentLocation: target == .start,
-                recentPlaces: recentPlaces,
+                recentPlaces: session.recentPlaces,
                 biasCoordinate: session.locationAndSim.latestLocation?.coordinate,
                 onSelect: { place in choosePlace(place, for: target) }
             )
@@ -59,8 +60,10 @@ struct ContentView: View {
         }
         .onAppear {
             session.locationAndSim.startLocationUpdates()
-            session.bleManager.activate()
-            session.phoneStatusReporter.start()
+            showBoardTrip()
+        }
+        .onChange(of: session.boardTrip?.id) {
+            showBoardTrip()
         }
         .onChange(of: scenePhase) {
             // GPS runs in the background only during navigation; otherwise it stops when the app is not visible.
@@ -269,7 +272,7 @@ struct ContentView: View {
         case .destination:
             guard let place else { return }
             destinationPlace = place
-            recentPlaces.rememberPlace(place)
+            session.rememberDestination(place)
             loadLookAroundScene(near: place.coordinate)
         }
         Task { await calculateRoutes() }
@@ -353,6 +356,20 @@ struct ContentView: View {
         Task {
             lookAroundScene = await LookAroundLoader.fetchScene(near: coordinate)
         }
+    }
+
+    /// A route started from the board: the map shows it as if it was chosen here (the session already navigates it).
+    private func showBoardTrip() {
+        guard let boardTrip = session.boardTrip, boardTrip.id != shownBoardTripID else { return }
+        shownBoardTripID = boardTrip.id
+        searchTarget = nil
+        startPlace = nil
+        destinationPlace = boardTrip.place
+        routes = boardTrip.routes
+        selectedRouteIndex = 0
+        routeError = nil
+        isFollowingRider = true
+        loadLookAroundScene(near: boardTrip.place.coordinate)
     }
 
     private func startNavigation() {

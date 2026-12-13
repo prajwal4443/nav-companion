@@ -11,7 +11,8 @@ namespace {
 // ~100 ms, so the queue holds a few hundred milliseconds of chunks. Overflow is counted, never silent.
 constexpr UBaseType_t MAP_CHUNK_QUEUE_LENGTH = 48;
 constexpr UBaseType_t LIVE_PACKET_QUEUE_LENGTH = 4;
-constexpr UBaseType_t CONTROL_QUEUE_LENGTH = 4;
+// On connect the app sends its status, the backlight and five recent places in a row.
+constexpr UBaseType_t CONTROL_QUEUE_LENGTH = 10;
 // Large enough for 180-byte chunks (+3 ATT header) and for most live packets in one write.
 constexpr uint16_t PREFERRED_MTU = 512;
 

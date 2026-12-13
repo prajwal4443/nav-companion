@@ -1,5 +1,14 @@
 import Foundation
 import Observation
+import UIKit
+@preconcurrency import MapKit
+
+/// A route the rider started by tapping a recent place on the board, for the map screen to show.
+struct BoardTrip {
+    let id = UUID()
+    let place: ChosenPlace
+    let routes: [MKRoute]
+}
 
 /// The 1 Hz loop: rider state -> snap to route -> heading-up projection -> packet -> BLE + virtual display.
 @MainActor
@@ -24,6 +33,10 @@ final class NavigationSession {
     let spokenGuidance = SpokenGuidance()
     /// Receives every byte the real board receives and draws the virtual ESP32 screen.
     let simulatedESP32 = SimulatedESP32()
+    /// The last destinations: the search screen lists them, and the board shows the first five.
+    let recentPlaces = RecentPlacesStore()
+    /// The latest route started from the board (nil until one is).
+    private(set) var boardTrip: BoardTrip?
 
     let displayProfile = DisplayProfile.st7735
     private(set) var routePath: RoutePath?
@@ -55,9 +68,53 @@ final class NavigationSession {
     private var tickTask: Task<Void, Never>?
     private var mapPackTask: Task<Void, Never>?
 
+    /// Starts the board link at launch rather than when the map appears: when iOS starts the app in the background for
+    /// the board, there may be no screen at all.
     init() {
         firmwareUpdater = BoardFirmwareUpdater(bleManager: bleManager)
         phoneStatusReporter = PhoneStatusReporter(bleManager: bleManager)
+        bleManager.setBoardRecentPlaces(recentPlaces.places)
+        bleManager.onRecentPlaceChosen = { [weak self] place in self?.startTripFromBoard(to: place) }
+        bleManager.activate()
+        phoneStatusReporter.start()
+    }
+
+    /// Adds a destination to the recent places (first) and updates the board's list.
+    func rememberDestination(_ place: ChosenPlace) {
+        recentPlaces.rememberPlace(place)
+        bleManager.setBoardRecentPlaces(recentPlaces.places)
+    }
+
+    /// The rider tapped a recent place on the board: plans the fastest route from here and starts navigating, as
+    /// pressing Start would. Works with the app in the background; a failure is shown on the board.
+    func startTripFromBoard(to recentPlace: RecentPlace) {
+        let place = ChosenPlace.makePlace(
+            title: recentPlace.title, subtitle: recentPlace.subtitle,
+            coordinate: CLLocationCoordinate2D(latitude: recentPlace.latitude, longitude: recentPlace.longitude))
+        // iOS gives a background launch only seconds; this asks for enough to get the route (navigation then keeps
+        // the app running through background location updates).
+        let backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Route from the board")
+        Task {
+            defer { UIApplication.shared.endBackgroundTask(backgroundTask) }
+            do {
+                let routes = try await RoutePlanner.calculateRoutes(from: findRouteStart(), to: place.mapItem)
+                stopNavigation()
+                loadRoute(RoutePlanner.buildRoutePath(from: routes[0]), expectedTravelTime: routes[0].expectedTravelTime)
+                startNavigation()
+                rememberDestination(place)
+                boardTrip = BoardTrip(place: place, routes: routes)
+            } catch {
+                bleManager.sendRouteFailure("Route failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// The last GPS fix when it is recent, otherwise Apple's current location (needed after a background launch).
+    private func findRouteStart() -> MKMapItem {
+        guard let location = locationAndSim.latestLocation, Date().timeIntervalSince(location.timestamp) < 120 else {
+            return MKMapItem.forCurrentLocation()
+        }
+        return MKMapItem(placemark: MKPlacemark(coordinate: location.coordinate))
     }
 
     func loadRoute(_ route: RoutePath, expectedTravelTime: TimeInterval) {
