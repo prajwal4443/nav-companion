@@ -9,7 +9,12 @@ final class SpokenGuidance: NSObject {
     static let earlyAnnouncementMeters = 400.0
     static let finalAnnouncementMeters = 50.0
 
-    var isMuted = false
+    static let mutedKey = "spokenGuidanceMuted"
+
+    /// Kept across rides and launches, like a setting.
+    var isMuted = UserDefaults.standard.bool(forKey: SpokenGuidance.mutedKey) {
+        didSet { UserDefaults.standard.set(isMuted, forKey: Self.mutedKey) }
+    }
     private(set) var audioError: String?
 
     private let synthesizer = AVSpeechSynthesizer()

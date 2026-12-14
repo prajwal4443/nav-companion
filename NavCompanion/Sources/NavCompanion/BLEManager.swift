@@ -91,6 +91,11 @@ final class BLEManager: NSObject {
     private var controlCharacteristic: CBCharacteristic?
     private var firmwareDataCharacteristic: CBCharacteristic?
     private var sendRateMeter = RateMeter()
+    /// When iOS first reported a write limit too small for a map chunk (nil while chunks fit). Right after a connection
+    /// (a restored one especially) iOS can report 20 bytes until the MTU exchange is done, so only a limit that stays
+    /// small is an error.
+    private var smallWriteLimitSince: Date?
+    static let smallWriteLimitGraceSeconds = 5.0
 
     /// iOS keeps the board's connection for this app while it is closed, and starts the app in the background
     /// when the board sends something (a tapped recent place). Not after the rider swipes the app away.
@@ -150,10 +155,17 @@ final class BLEManager: NSObject {
               peripheral.canSendWriteWithoutResponse else { return false }
         let withoutResponseLimit = peripheral.maximumWriteValueLength(for: .withoutResponse)
         guard chunk.count <= withoutResponseLimit else {
-            // The firmware must negotiate an MTU of at least 185 so a 180-byte chunk fits.
-            lastError = "Map chunk \(chunk.count) B exceeds MTU (\(withoutResponseLimit) B); raise the ESP32 MTU"
+            let since = smallWriteLimitSince ?? Date()
+            smallWriteLimitSince = since
+            if Date().timeIntervalSince(since) >= Self.smallWriteLimitGraceSeconds {
+                // Still small: connect again, which makes iOS read the board's MTU (512) afresh.
+                lastError = "Map chunk \(chunk.count) B exceeds MTU (\(withoutResponseLimit) B); reconnecting"
+                smallWriteLimitSince = nil
+                centralManager?.cancelPeripheralConnection(peripheral)
+            }
             return false
         }
+        smallWriteLimitSince = nil
         peripheral.writeValue(chunk, for: characteristic, type: .withoutResponse)
         return true
     }
@@ -335,6 +347,7 @@ final class BLEManager: NSObject {
     }
 
     private func forgetCharacteristics() {
+        smallWriteLimitSince = nil
         writeCharacteristic = nil
         mapChunkCharacteristic = nil
         notificationAppsCharacteristic = nil
