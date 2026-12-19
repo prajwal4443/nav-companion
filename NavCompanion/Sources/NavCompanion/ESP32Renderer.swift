@@ -184,17 +184,18 @@ enum ESP32Renderer {
         }
     }
 
-    /// Projects a polyline/polygon ring, or returns nil when its first vertex is too far away to matter.
+    /// Projects a polyline/polygon ring, or returns nil when its bounding box is too far away to matter. (Not its
+    /// first vertex: a road piece cut to the route corridor often starts at the corridor's far edge while crossing
+    /// right in front of the rider.)
     private static func projectNearbyPolyline(_ points: [LocalPoint], in visible: VisibleSection, viewport: Viewport) -> [Vector]? {
-        guard let firstPoint = points.first else { return nil }
-        let firstOffset = visible.calculateRiderRelative(firstPoint)
-        guard (firstOffset.east * firstOffset.east + firstOffset.north * firstOffset.north).squareRoot() <= cullRadiusMeters else {
-            return nil
-        }
-        return points.map { point in
-            let offset = visible.calculateRiderRelative(point)
-            return viewport.projectOffset(east: offset.east, north: offset.north)
-        }
+        guard !points.isEmpty else { return nil }
+        let offsets = points.map { visible.calculateRiderRelative($0) }
+        let easts = offsets.map { $0.east }
+        let norths = offsets.map { $0.north }
+        let gapEast = max(easts.min()!, 0, -easts.max()!)
+        let gapNorth = max(norths.min()!, 0, -norths.max()!)
+        guard gapEast * gapEast + gapNorth * gapNorth <= cullRadiusMeters * cullRadiusMeters else { return nil }
+        return offsets.map { viewport.projectOffset(east: $0.east, north: $0.north) }
     }
 
     private static func isLargeEnoughToDraw(_ ring: [Vector]) -> Bool {

@@ -39,6 +39,8 @@ void TftRasterizer::drawFrame(const board::DrawList &commands, RowSink screensho
         // The previous band may still be going out by DMA from this same buffer; clearing it early blanks its last rows.
         display.waitDMA();
         band.fillScreen(TFT_BLACK);
+        smoothShapes.setTarget(static_cast<uint16_t *>(band.getBuffer()), display.width(), bandTop,
+                               std::min(bandHeight, static_cast<int>(display.height()) - bandTop));
         for (const DrawCommand &command : commands) {
             if (isInBand(command)) executeCommand(command);
         }
@@ -99,29 +101,22 @@ void TftRasterizer::executeCommand(const DrawCommand &command) {
     switch (command.kind) {
         case DrawCommand::Kind::FILL_RECT:
             if (command.cornerRadius > 0) {
-                band.fillRoundRect(command.x, command.y - bandTop, command.width, command.height, command.cornerRadius, color);
+                smoothShapes.fillRoundRect(command.x, command.y, command.width, command.height, command.cornerRadius, color);
             } else {
                 band.fillRect(command.x, command.y - bandTop, command.width, command.height, color);
             }
             break;
         case DrawCommand::Kind::FILL_POLYGON:
-            scratchPoints.clear();
-            for (const board::PixelPoint &point : command.points) {
-                scratchPoints.push_back({static_cast<float>(point.x), static_cast<float>(point.y)});
-            }
-            fillPolygon(scratchPoints, color);
+            convertToPixelCentres(command.points);
+            smoothShapes.fillPolygon(scratchPoints.data(), scratchPoints.size(), color);
             break;
-        case DrawCommand::Kind::POLYLINE: {
-            std::vector<FloatPoint> linePoints;
-            linePoints.reserve(command.points.size());
-            for (const board::PixelPoint &point : command.points) {
-                linePoints.push_back({static_cast<float>(point.x), static_cast<float>(point.y)});
-            }
-            drawThickPolyline(linePoints, static_cast<float>(command.width), color);
+        case DrawCommand::Kind::POLYLINE:
+            convertToPixelCentres(command.points);
+            smoothShapes.strokePolyline(scratchPoints.data(), scratchPoints.size(), static_cast<float>(command.width), color);
             break;
-        }
         case DrawCommand::Kind::FILL_CIRCLE:
-            band.fillCircle(command.x, command.y - bandTop, command.radius, color);
+            // The size LovyanGFX's fillCircle gives: every pixel within `radius` of the centre pixel.
+            smoothShapes.fillCircle(command.x + 0.5f, command.y + 0.5f, command.radius + 0.5f, color);
             break;
         case DrawCommand::Kind::TEXT:
             drawText(command);
@@ -132,59 +127,10 @@ void TftRasterizer::executeCommand(const DrawCommand &command) {
     }
 }
 
-// Scanline fill (even-odd) of the pixels whose centres lie inside the polygon; screen coordinates, clipped to the band.
-void TftRasterizer::fillPolygon(const std::vector<FloatPoint> &points, uint16_t color) {
-    if (points.size() < 3) return;
-    float minY = points.front().y;
-    float maxY = points.front().y;
-    for (const FloatPoint &point : points) {
-        minY = std::min(minY, point.y);
-        maxY = std::max(maxY, point.y);
-    }
-    int firstRow = std::max(bandTop, static_cast<int>(std::ceil(minY - 0.5f)));
-    int lastRow = std::min(bandTop + bandHeight - 1, static_cast<int>(std::floor(maxY - 0.5f)));
-    for (int row = firstRow; row <= lastRow; row++) {
-        float sampleY = row + 0.5f;
-        rowCrossings.clear();
-        for (size_t index = 0; index < points.size(); index++) {
-            const FloatPoint &start = points[index];
-            const FloatPoint &end = points[(index + 1) % points.size()];
-            bool crosses = (start.y <= sampleY && end.y > sampleY) || (end.y <= sampleY && start.y > sampleY);
-            if (!crosses) continue;
-            rowCrossings.push_back(start.x + (sampleY - start.y) * (end.x - start.x) / (end.y - start.y));
-        }
-        std::sort(rowCrossings.begin(), rowCrossings.end());
-        for (size_t pairIndex = 0; pairIndex + 1 < rowCrossings.size(); pairIndex += 2) {
-            int firstColumn = static_cast<int>(std::ceil(rowCrossings[pairIndex] - 0.5f));
-            int lastColumn = static_cast<int>(std::floor(rowCrossings[pairIndex + 1] - 0.5f));
-            if (lastColumn >= firstColumn) band.drawFastHLine(firstColumn, row - bandTop, lastColumn - firstColumn + 1, color);
-        }
-    }
-}
-
-// A stroke with round caps and joins: one quad per segment plus a disc at every vertex.
-void TftRasterizer::drawThickPolyline(const std::vector<FloatPoint> &points, float width, uint16_t color) {
-    float halfWidth = width / 2;
-    int discRadius = std::max(0, static_cast<int>(std::lround((width - 1) / 2)));
-    std::vector<FloatPoint> quad(4);
-    for (size_t index = 0; index + 1 < points.size(); index++) {
-        const FloatPoint &start = points[index];
-        const FloatPoint &end = points[index + 1];
-        float deltaX = end.x - start.x;
-        float deltaY = end.y - start.y;
-        float length = std::sqrt(deltaX * deltaX + deltaY * deltaY);
-        if (length < 0.01f) continue;
-        float normalX = -deltaY / length * halfWidth;
-        float normalY = deltaX / length * halfWidth;
-        quad[0] = {start.x + normalX, start.y + normalY};
-        quad[1] = {end.x + normalX, end.y + normalY};
-        quad[2] = {end.x - normalX, end.y - normalY};
-        quad[3] = {start.x - normalX, start.y - normalY};
-        fillPolygon(quad, color);
-    }
-    for (const FloatPoint &point : points) {
-        band.fillCircle(static_cast<int>(std::lround(point.x)), static_cast<int>(std::lround(point.y)) - bandTop, discRadius, color);
-    }
+// Command points are whole pixels; the shapes take continuous coordinates, where a pixel's centre is +0.5.
+void TftRasterizer::convertToPixelCentres(const std::vector<board::PixelPoint> &points) {
+    scratchPoints.clear();
+    for (const board::PixelPoint &point : points) scratchPoints.push_back({point.x + 0.5f, point.y + 0.5f});
 }
 
 void TftRasterizer::drawText(const DrawCommand &command) {
@@ -232,7 +178,8 @@ void TftRasterizer::drawTurnIcon(TurnCode turn, int originX, int originY, int si
             drawArrow({{15, 20}, {15, 7}, {13, 4}, {9, 4}, {7, 7}, {7, 14}}, {7, 18}, 180, left, top, unit, strokeWidth);
             break;
         case TurnCode::FINISH: {
-            drawThickPolyline({{left + 4 * unit, top + 2 * unit}, {left + 4 * unit, top + 21 * unit}}, strokeWidth, TFT_WHITE);
+            const SmoothShapes::Point pole[] = {{left + 4 * unit, top + 2 * unit}, {left + 4 * unit, top + 21 * unit}};
+            smoothShapes.strokePolyline(pole, 2, strokeWidth, TFT_WHITE);
             for (int row = 0; row < 2; row++) {
                 for (int column = 0; column < 4; column++) {
                     if ((row + column) % 2 != 0) continue;
@@ -248,23 +195,23 @@ void TftRasterizer::drawTurnIcon(TurnCode turn, int originX, int originY, int si
 }
 
 // A shaft through `shaft` grid points and a filled triangular head at `tip`, pointing `headingDegrees` (0 = up).
-void TftRasterizer::drawArrow(const std::vector<FloatPoint> &shaft, FloatPoint tip, float headingDegrees, float originX,
-                              float originY, float unit, float strokeWidth) {
-    std::vector<FloatPoint> shaftPixels;
-    for (const FloatPoint &point : shaft) shaftPixels.push_back({originX + point.x * unit, originY + point.y * unit});
-    drawThickPolyline(shaftPixels, strokeWidth, TFT_WHITE);
+void TftRasterizer::drawArrow(const std::vector<SmoothShapes::Point> &shaft, SmoothShapes::Point tip, float headingDegrees,
+                              float originX, float originY, float unit, float strokeWidth) {
+    std::vector<SmoothShapes::Point> shaftPixels;
+    for (const SmoothShapes::Point &point : shaft) shaftPixels.push_back({originX + point.x * unit, originY + point.y * unit});
+    smoothShapes.strokePolyline(shaftPixels.data(), shaftPixels.size(), strokeWidth, TFT_WHITE);
 
     float headingRadians = headingDegrees * DEGREES_TO_RADIANS;
     float cosine = std::cos(headingRadians);
     float sine = std::sin(headingRadians);
     float headCenterX = tip.x;
     float headCenterY = tip.y + 3.0f * cosine;
-    const FloatPoint headShape[] = {{0, -4}, {-5, 3}, {5, 3}};
-    std::vector<FloatPoint> headPixels;
-    for (const FloatPoint &corner : headShape) {
+    const SmoothShapes::Point headShape[] = {{0, -4}, {-5, 3}, {5, 3}};
+    std::vector<SmoothShapes::Point> headPixels;
+    for (const SmoothShapes::Point &corner : headShape) {
         float rotatedX = corner.x * cosine - corner.y * sine;
         float rotatedY = corner.x * sine + corner.y * cosine;
         headPixels.push_back({originX + (headCenterX + rotatedX) * unit, originY + (headCenterY + rotatedY) * unit});
     }
-    fillPolygon(headPixels, TFT_WHITE);
+    smoothShapes.fillPolygon(headPixels.data(), headPixels.size(), TFT_WHITE);
 }

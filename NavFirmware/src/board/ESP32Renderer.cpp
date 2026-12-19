@@ -278,12 +278,26 @@ bool convertNearbyToCamera(const std::vector<LocalPoint> &points, const VisibleS
                            double cullRadius, std::vector<Vector2> &cameraPoints) {
     cameraPoints.clear();
     if (points.empty()) return false;
-    MetersOffset firstOffset = visible.calculateRiderRelative(points.front());
-    if (std::sqrt(firstOffset.east * firstOffset.east + firstOffset.north * firstOffset.north) > cullRadius) return false;
+    // Kept when its bounding box comes within the radius: a road piece cut to the route corridor often starts at the
+    // corridor's far edge while crossing right in front of the rider.
+    double minimumEast = HUGE_VAL;
+    double maximumEast = -HUGE_VAL;
+    double minimumNorth = HUGE_VAL;
+    double maximumNorth = -HUGE_VAL;
     cameraPoints.reserve(points.size());
     for (const LocalPoint &point : points) {
         MetersOffset offset = visible.calculateRiderRelative(point);
+        minimumEast = std::min(minimumEast, offset.east);
+        maximumEast = std::max(maximumEast, offset.east);
+        minimumNorth = std::min(minimumNorth, offset.north);
+        maximumNorth = std::max(maximumNorth, offset.north);
         cameraPoints.push_back(viewport.convertToCamera(offset.east, offset.north));
+    }
+    double gapEast = std::max({minimumEast, 0.0, -maximumEast});
+    double gapNorth = std::max({minimumNorth, 0.0, -maximumNorth});
+    if (gapEast * gapEast + gapNorth * gapNorth > cullRadius * cullRadius) {
+        cameraPoints.clear();
+        return false;
     }
     return true;
 }
@@ -295,8 +309,8 @@ std::vector<Vector2> projectCameraPoints(const std::vector<Vector2> &cameraPoint
     return projected;
 }
 
-// True when every first point (or anchor) in the run is more than `radius` metres from the rider, so the run can be
-// skipped. Skipping is held back by a metre so rounding never drops a feature the per-feature test would keep.
+// True when the run's box (every point of its features, or their label anchors) is more than `radius` metres from the
+// rider, so the run can be skipped. Skipping is held back by a metre so rounding never drops a feature the per-feature test would keep.
 bool isBlockBeyond(const FeatureBlock &block, const VisibleSection &visible, double radius) {
     if (!block.hasBox) return true;
     double riderX = visible.riderOffsetEast;

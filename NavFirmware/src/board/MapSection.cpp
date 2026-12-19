@@ -139,8 +139,10 @@ bool readHeader(const uint8_t *encoded, size_t length, SectionHeader &header, si
 
 namespace {
 
-// Adds the next feature (starting at `startPosition`, with `point` as its first point or anchor, if any) to `runs`.
-void addFeatureToRuns(FeatureRuns &runs, size_t startPosition, const LocalPoint *point) {
+// Adds the next feature (starting at `startPosition`, with `points` as all its points, or its label anchor) to `runs`.
+// The run's box holds every point, not just first points: a road piece cut to the route corridor often starts at the
+// corridor's far edge while passing right by the rider.
+void addFeatureToRuns(FeatureRuns &runs, size_t startPosition, const LocalPoint *points, size_t pointCount) {
     if (runs.blocks.empty() || runs.blocks.back().featureCount == FeatureBlock::MAX_FEATURES) {
         FeatureBlock block;
         block.startPosition = startPosition;
@@ -148,15 +150,17 @@ void addFeatureToRuns(FeatureRuns &runs, size_t startPosition, const LocalPoint 
     }
     FeatureBlock &block = runs.blocks.back();
     block.featureCount++;
-    if (point == nullptr) return;
-    if (!block.hasBox) {
-        block.minimum = *point;
-        block.maximum = *point;
-        block.hasBox = true;
-        return;
+    for (size_t index = 0; index < pointCount; index++) {
+        const LocalPoint &point = points[index];
+        if (!block.hasBox) {
+            block.minimum = point;
+            block.maximum = point;
+            block.hasBox = true;
+            continue;
+        }
+        block.minimum = {std::min(block.minimum.x, point.x), std::min(block.minimum.y, point.y)};
+        block.maximum = {std::max(block.maximum.x, point.x), std::max(block.maximum.y, point.y)};
     }
-    block.minimum = {std::min(block.minimum.x, point->x), std::min(block.minimum.y, point->y)};
-    block.maximum = {std::max(block.maximum.x, point->x), std::max(block.maximum.y, point->y)};
 }
 
 // Decodes every polyline and label of a payload once, filling `index`; false when the payload is malformed.
@@ -166,21 +170,21 @@ bool walkPayload(const uint8_t *payload, size_t payloadLength, SectionIndex &ind
     for (uint64_t remaining = cursor.readVarint(); remaining != 0 && !cursor.isTruncated; remaining--) {
         size_t startPosition = cursor.readPosition();
         cursor.readPolyline(points);
-        addFeatureToRuns(index.buildings, startPosition, points.empty() ? nullptr : &points.front());
+        addFeatureToRuns(index.buildings, startPosition, points.data(), points.size());
     }
     index.buildings.endPosition = cursor.readPosition();
     for (uint64_t remaining = cursor.readVarint(); remaining != 0 && !cursor.isTruncated; remaining--) {
         size_t startPosition = cursor.readPosition();
         cursor.readByte();
         cursor.readPolyline(points);
-        addFeatureToRuns(index.roads, startPosition, points.empty() ? nullptr : &points.front());
+        addFeatureToRuns(index.roads, startPosition, points.data(), points.size());
     }
     index.roads.endPosition = cursor.readPosition();
     SectionLabel label;
     for (uint64_t remaining = cursor.readVarint(); remaining != 0 && !cursor.isTruncated; remaining--) {
         size_t startPosition = cursor.readPosition();
         cursor.readLabel(label);
-        addFeatureToRuns(index.labels, startPosition, &label.anchor);
+        addFeatureToRuns(index.labels, startPosition, &label.anchor, 1);
     }
     index.labels.endPosition = cursor.readPosition();
     cursor.readPolyline(points);
