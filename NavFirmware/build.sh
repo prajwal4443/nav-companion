@@ -15,7 +15,7 @@ if [[ "${1:-}" == "upload" ]]; then
 fi
 
 # Default 4 MB layout: two 1.25 MB app slots (an update writes the spare one) and a 1.375 MB data partition, used by
-# LittleFS for map sections.
+# map sections (FlashSectionStorage, read in place).
 OUTPUT_DIR="$SKETCH_DIR/build"
 "$ARDUINO_CLI" compile --fqbn esp32:esp32:esp32:PartitionScheme=default \
     --warnings default --output-dir "$OUTPUT_DIR" "${UPLOAD_ARGS[@]}" "$SKETCH_DIR"

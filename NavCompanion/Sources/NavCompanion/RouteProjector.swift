@@ -589,4 +589,35 @@ extension RouteProjector {
             calculateDistanceToSegment(point, segmentStart: $0.0, segmentEnd: $0.1)
         }.min() ?? .infinity
     }
+
+    /// True when some part of `line` (any segment, not only its vertices) comes within `distance` of `polyline`.
+    /// A straight street often has no vertex between its ends, so vertices alone miss one crossing the route.
+    static func isPolyline(_ line: [SIMD2<Double>], within distance: Double, of polyline: [SIMD2<Double>]) -> Bool {
+        guard line.count >= 2, polyline.count >= 2 else { return false }
+        for (lineStart, lineEnd) in zip(line, line.dropFirst()) {
+            for (start, end) in zip(polyline, polyline.dropFirst())
+            where calculateDistanceBetweenSegments(lineStart, lineEnd, start, end) <= distance {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Shortest distance between two segments: 0 when they cross, else the nearest end to the other segment.
+    static func calculateDistanceBetweenSegments(
+        _ firstStart: SIMD2<Double>, _ firstEnd: SIMD2<Double>, _ secondStart: SIMD2<Double>, _ secondEnd: SIMD2<Double>
+    ) -> Double {
+        func calculateTurn(_ origin: SIMD2<Double>, _ first: SIMD2<Double>, _ second: SIMD2<Double>) -> Double {
+            (first.x - origin.x) * (second.y - origin.y) - (first.y - origin.y) * (second.x - origin.x)
+        }
+        let firstSides = (calculateTurn(firstStart, firstEnd, secondStart), calculateTurn(firstStart, firstEnd, secondEnd))
+        let secondSides = (calculateTurn(secondStart, secondEnd, firstStart), calculateTurn(secondStart, secondEnd, firstEnd))
+        if firstSides.0 * firstSides.1 < 0 && secondSides.0 * secondSides.1 < 0 { return 0 }
+        return min(
+            calculateDistanceToSegment(firstStart, segmentStart: secondStart, segmentEnd: secondEnd),
+            calculateDistanceToSegment(firstEnd, segmentStart: secondStart, segmentEnd: secondEnd),
+            calculateDistanceToSegment(secondStart, segmentStart: firstStart, segmentEnd: firstEnd),
+            calculateDistanceToSegment(secondEnd, segmentStart: firstStart, segmentEnd: firstEnd)
+        )
+    }
 }

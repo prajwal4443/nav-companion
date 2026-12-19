@@ -113,6 +113,8 @@ private:
     uint16_t sessionConnectionHandle = 0;
     NimBLERemoteCharacteristic *controlPoint = nullptr;
     std::atomic<uint32_t> sessionNumber{0};
+    // millis() when the Notification Source was last subscribed; events soon after are iOS's replay (dropped).
+    std::atomic<uint32_t> subscribedAtMillis{0};
     std::atomic<bool> isAwaitingResponse{false};
     // The response being reassembled; written by the host task, read and reset by this class's task only while no
     // request is outstanding.

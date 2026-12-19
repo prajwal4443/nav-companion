@@ -40,7 +40,8 @@ namespace {
 constexpr const char *DEVICE_NAME = "NavCompanion ESP32";
 constexpr uint32_t STATUS_REPEAT_MILLIS = 1000;
 constexpr uint32_t SERIAL_REPORT_MILLIS = 1000;
-constexpr int BAND_HEIGHT = 40;
+// Two band buffers of this many rows (9.6 KB each): one is drawn while the other goes out to the panel.
+constexpr int BAND_HEIGHT = 20;
 // A section bigger than this cannot be assembled in RAM (the ~80 KB/km target with headroom; real ones are 6–16 KB).
 constexpr size_t MAX_SECTION_BYTES = 96 * 1024;
 // The phone sends one section at a time; two partials cover a resend overlapping the next section.
@@ -642,7 +643,7 @@ void setup() {
     display.setBrightness(static_cast<uint8_t>(backlightSchedule.dayPercent * 255 / 100));
     display.fillScreen(TFT_BLACK);
 
-    if (!sectionStorage.mountAndClear()) {
+    if (!sectionStorage.mapPartition()) {
         showStartupError("Flash storage failed");
         return;
     }

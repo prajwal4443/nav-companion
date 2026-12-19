@@ -1,5 +1,5 @@
 // PC check of SmoothShapes: draws lines at many angles, discs, polygons and rounded rectangles band by band (as the
-// board does, 40 rows at a time) and saves the 240 x 320 result as a binary PPM to inspect.
+// board does, 20 rows at a time) and saves the 240 x 320 result as a binary PPM to inspect.
 // Build: g++ -std=c++17 -O2 -I../src host-test/smooth_shapes_main.cpp src/firmware/SmoothShapes.cpp -o smooth_shapes
 // Usage: smooth_shapes <output.ppm>
 #include <cmath>
@@ -12,12 +12,12 @@ namespace {
 
 constexpr int SCREEN_WIDTH = 240;
 constexpr int SCREEN_HEIGHT = 320;
-constexpr int BAND_HEIGHT = 40;
-constexpr uint16_t BACKGROUND = 0x18E3;
-constexpr uint16_t ROAD = 0x7BCF;
+constexpr int BAND_HEIGHT = 20;
+constexpr uint16_t BACKGROUND = 0x10C3;
+constexpr uint16_t ROAD = 0xEF7E;
 constexpr uint16_t ROUTE = 0x07FF;
 constexpr uint16_t ROUTE_CASING = 0x02B2;
-constexpr uint16_t ROOF = 0x4208;
+constexpr uint16_t ROOF = 0x3A2A;
 constexpr uint16_t BANNER = 0x0B4B;
 constexpr uint16_t WHITE = 0xFFFF;
 constexpr uint16_t PUCK = 0x2A5F;

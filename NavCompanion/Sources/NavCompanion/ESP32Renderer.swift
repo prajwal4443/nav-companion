@@ -17,10 +17,11 @@ enum DrawCommand: Sendable, Equatable {
 }
 
 enum ESP32Palette {
-    static let mapBackground: UInt16 = 0x18E3
-    static let building: UInt16 = 0x31A6
-    static let minorRoad: UInt16 = 0x52AA
-    static let majorRoad: UInt16 = 0x7BCF
+    /// The board's sunlight palette (NavFirmware ESP32Renderer.h): near-black ground, dim slate buildings, bright roads.
+    static let mapBackground: UInt16 = 0x10C3
+    static let building: UInt16 = 0x3A2A
+    static let minorRoad: UInt16 = 0x94B4
+    static let majorRoad: UInt16 = 0xEF7E
     static let route: UInt16 = 0x07FF
     static let routeCasing: UInt16 = 0x02B2
     static let banner: UInt16 = 0x0B4B

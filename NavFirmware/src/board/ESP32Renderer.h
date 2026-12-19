@@ -29,6 +29,9 @@ struct DrawCommand {
     int16_t size = 0;
     int16_t angleDegrees = 0;
     TurnCode turn = TurnCode::STRAIGHT;
+    // FILL_POLYGON and POLYLINE points are in 1/2^subpixelBits pixel steps: the map places its lines and buildings
+    // between whole pixels, so their anti-aliased edges glide as the map turns instead of jumping a pixel at a time.
+    uint8_t subpixelBits = 0;
     std::vector<PixelPoint> points;
     std::string text;
 
@@ -41,17 +44,19 @@ struct DrawCommand {
 using DrawList = std::deque<DrawCommand>;
 
 namespace ESP32Palette {
-constexpr int MAP_BACKGROUND = 0x18E3;
-// 3D buildings: the walls a shade above the background, the roofs lighter (still below the minor roads).
-constexpr int BUILDING_WALL = 0x2945;
-constexpr int BUILDING_ROOF = 0x4208;
-constexpr int MINOR_ROAD = 0x52AA;
-constexpr int MAJOR_ROAD = 0x7BCF;
+// Made to read in sunlight: near-black ground, buildings in dim slate that stay back, roads bright and neutral (major
+// near white, minor mid grey) so the street pattern stands out, and the route the only saturated colour.
+constexpr int MAP_BACKGROUND = 0x10C3;  // #14181C
+// 3D buildings: the walls a shade above the background, the roofs lighter (well below the minor roads).
+constexpr int BUILDING_WALL = 0x2166;  // #262D36
+constexpr int BUILDING_ROOF = 0x3A2A;  // #3B4552
+constexpr int MINOR_ROAD = 0x94B4;     // #9097A0
+constexpr int MAJOR_ROAD = 0xEF7E;     // #ECEFF2
 constexpr int ROUTE = 0x07FF;
 constexpr int ROUTE_CASING = 0x02B2;
-// The route already ridden: light grey on a dark grey edge, clearly apart from the cyan route ahead and the roads.
-constexpr int PASSED_ROUTE = 0xA534;
-constexpr int PASSED_ROUTE_CASING = 0x4228;
+// The route already ridden: muted steel blue on a dark edge, apart from the cyan route ahead and the grey roads.
+constexpr int PASSED_ROUTE = 0x6C75;         // #6E8FA8
+constexpr int PASSED_ROUTE_CASING = 0x29C9;  // #2A3A48
 constexpr int BANNER = 0x0B4B;
 constexpr int THEN_TAB = 0x0A69;
 constexpr int ETA_GREEN = 0x3E68;

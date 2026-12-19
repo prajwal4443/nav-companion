@@ -1,5 +1,6 @@
 #include "AncsClient.h"
 
+#include <Arduino.h>
 #include <NimBLEDevice.h>
 
 #include <algorithm>
@@ -46,6 +47,9 @@ constexpr uint16_t CURRENT_TIME_SERVICE_UUID = 0x1805;
 constexpr uint16_t CURRENT_TIME_UUID = 0x2A2B;
 constexpr uint16_t LOCAL_TIME_INFORMATION_UUID = 0x2A0F;
 constexpr BaseType_t TASK_CORE = 0;
+// After subscribing (every board start and reconnect), events this soon are part of iOS's replay of what is already on
+// the phone, even when not flagged pre-existing (such as a grouped thread re-sent as modified): the board starts empty.
+constexpr uint32_t REPLAY_SETTLE_MILLIS = 10000;
 // On subscribe iOS replays everything already in Notification Centre at once; each is fetched in turn.
 constexpr UBaseType_t COMMAND_QUEUE_LENGTH = 32;
 constexpr UBaseType_t EVENT_QUEUE_LENGTH = 4;
@@ -128,10 +132,14 @@ void AncsClient::startSession(uint16_t connectionHandle) {
         notificationSource != nullptr && dataSource != nullptr && foundControlPoint != nullptr &&
         dataSource->subscribe(true, [this](NimBLERemoteCharacteristic *, uint8_t *bytes, size_t length, bool) {
             receiveDataSource(bytes, length);
-        }) &&
-        notificationSource->subscribe(true, [this](NimBLERemoteCharacteristic *, uint8_t *bytes, size_t length, bool) {
-            receiveNotificationSource(bytes, length);
         });
+    if (isSubscribed) {
+        subscribedAtMillis = millis();
+        isSubscribed = notificationSource->subscribe(
+            true, [this](NimBLERemoteCharacteristic *, uint8_t *bytes, size_t length, bool) {
+                receiveNotificationSource(bytes, length);
+            });
+    }
     // Music needs no "Share System Notifications", so it is set up even when ANCS is not shared (once per link: this
     // runs again every few seconds while sharing is off).
     if (!media->isReady) media->startSession(client);
@@ -238,7 +246,8 @@ void AncsClient::receiveNotificationSource(const uint8_t *bytes, size_t length) 
     // only fresh ones, apart from a call still ringing or in progress.
     uint8_t category = bytes[2];
     bool isCallNow = category == NotificationEvent::CATEGORY_INCOMING_CALL || category == NotificationEvent::CATEGORY_ACTIVE_CALL;
-    if ((eventFlags & FLAG_PRE_EXISTING) != 0 && !isCallNow) return;
+    bool isReplaying = millis() - subscribedAtMillis < REPLAY_SETTLE_MILLIS;
+    if (((eventFlags & FLAG_PRE_EXISTING) != 0 || isReplaying) && !isCallNow) return;
     Command command{Command::Kind::FETCH_ATTRIBUTES, 0, uid, bytes[2], eventFlags,
                     eventId == EVENT_MODIFIED || (eventFlags & FLAG_PRE_EXISTING) != 0, false};
     if (xQueueSend(commandQueue, &command, 0) != pdTRUE) droppedCount++;

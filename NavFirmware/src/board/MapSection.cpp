@@ -212,22 +212,27 @@ std::shared_ptr<EncodedSection> validateSection(std::vector<uint8_t> encoded) {
     section->header = header;
     section->payloadOffset = HEADER_BYTES;
     section->payloadLength = payloadLength;
-    section->encoded = std::move(encoded);
+    section->encoded = SectionBytes::takeOwnership(std::move(encoded));
     section->index = std::move(index);
     return section;
 }
 
 SectionIndex buildSectionIndex(const EncodedSection &section) {
     SectionIndex index;
-    walkPayload(section.encoded.data() + section.payloadOffset, section.payloadLength, index);
+    walkPayload(section.encoded.data + section.payloadOffset, section.payloadLength, index);
     return index;
 }
 
 }  // namespace MapSectionCodec
 
+SectionBytes SectionBytes::takeOwnership(std::vector<uint8_t> bytes) {
+    auto owned = std::make_shared<const std::vector<uint8_t>>(std::move(bytes));
+    return {owned, owned->data(), owned->size()};
+}
+
 // SectionReader reuses ByteCursor's rules through a private cursor kept in the same position.
 SectionReader::SectionReader(const EncodedSection &section)
-    : bytes(section.encoded.data() + section.payloadOffset), length(section.payloadLength) {}
+    : bytes(section.encoded.data + section.payloadOffset), length(section.payloadLength) {}
 
 int SectionReader::readByte() {
     ByteCursor cursor(bytes, length);

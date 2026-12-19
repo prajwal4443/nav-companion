@@ -2,18 +2,17 @@
 
 #include <algorithm>
 #include <cstdlib>
-#include <new>
 
 namespace board {
 
-bool MemorySectionStorage::writeSection(int index, const std::vector<uint8_t> &encoded) {
+bool MemorySectionStorage::writeSection(int index, const SectionBytes &encoded) {
     encodedSections[index] = encoded;
     return true;
 }
 
-std::vector<uint8_t> MemorySectionStorage::readSection(int index) {
+SectionBytes MemorySectionStorage::readSection(int index) {
     auto found = encodedSections.find(index);
-    return found == encodedSections.end() ? std::vector<uint8_t>() : found->second;
+    return found == encodedSections.end() ? SectionBytes() : found->second;
 }
 
 void MemorySectionStorage::removeSection(int index) { encodedSections.erase(index); }
@@ -42,12 +41,12 @@ std::shared_ptr<EncodedSection> MapSectionStore::loadSection(int index) {
         sectionCache.push_back(section);
         return section;
     }
-    std::vector<uint8_t> encoded = readSectionFreeingCache(index);
+    SectionBytes encoded = storage.readSection(index);
     SectionHeader header;
     size_t payloadLength = 0;
-    // Storage was written from validated bytes; only the header is re-read (a damaged file would fail here).
-    if (encoded.size() < MapSectionCodec::HEADER_BYTES ||
-        !MapSectionCodec::readHeader(encoded.data(), encoded.size(), header, payloadLength)) {
+    // Storage was written from validated bytes and checked after writing; only the header is re-read.
+    if (encoded.data == nullptr || encoded.size < MapSectionCodec::HEADER_BYTES ||
+        !MapSectionCodec::readHeader(encoded.data, encoded.size, header, payloadLength)) {
         return nullptr;
     }
     auto section = std::make_shared<EncodedSection>();
@@ -57,21 +56,6 @@ std::shared_ptr<EncodedSection> MapSectionStore::loadSection(int index) {
     section->encoded = std::move(encoded);
     cacheSection(section);
     return section;
-}
-
-// A section is read into one block of its full size (up to ~17 KB). On a fragmented heap that block may not exist even
-// with plenty free in total; the cached sections are then let go, oldest first, until it fits. Without that, every
-// frame failed on the same read and the screen froze on the last frame drawn. Empty when it never fits: the frame is
-// drawn without this section.
-std::vector<uint8_t> MapSectionStore::readSectionFreeingCache(int index) {
-    for (;;) {
-        try {
-            return storage.readSection(index);
-        } catch (const std::bad_alloc &) {
-            if (sectionCache.empty()) return {};
-            sectionCache.erase(sectionCache.begin());
-        }
-    }
 }
 
 void MapSectionStore::cacheSection(const std::shared_ptr<EncodedSection> &section) {
@@ -97,31 +81,46 @@ void MapSectionStore::updateRiderSection(int index) {
 
 void MapSectionStore::insertSection(const std::shared_ptr<EncodedSection> &section) {
     const SectionHeader &header = section->header;
-    int encodedSize = static_cast<int>(section->encoded.size());
+    int storedSize = storage.calculateStoredBytes(static_cast<int>(section->encoded.size));
     if (!routeID || *routeID != header.routeID) {
         removeAllSections();
         riderSection = 0;
         routeID = header.routeID;
     }
     auto replaced = storedSections.find(header.index);
-    int replacedSize = replaced == storedSections.end() ? 0 : replaced->second.encodedSize;
-    int bytesToFree = encodedSize - replacedSize - calculateFreeBytes();
+    int replacedSize = replaced == storedSections.end() ? 0 : replaced->second.storedSize;
+    int bytesToFree = storedSize - replacedSize - calculateFreeBytes();
     std::vector<int> evictionPlan;
     if (bytesToFree > 0 && !planEvictions(bytesToFree, header.index, evictionPlan)) return;
     for (int evictedIndex : evictionPlan) removeSection(evictedIndex);
     removeSection(header.index);
-    if (!storage.writeSection(header.index, section->encoded)) return;
-    storedSections[header.index] = {header, encodedSize};
-    usedBytes += encodedSize;
-    // Only the sections drawn now (the rider's and its neighbours) are kept in RAM: caching every arrival would push
-    // them out while a route streams in, and each frame would read them back from flash. Others load when reached.
+    if (!writeSectionEvictingMore(section)) return;
+    storedSections[header.index] = {header, storedSize};
+    usedBytes += storedSize;
+    // From here on the section is read in place from storage; the received RAM copy goes once its holders let go.
+    section->encoded = storage.readSection(header.index);
+    // Only the sections drawn now (the rider's and its neighbours) keep their index cached: caching every arrival
+    // would push them out while a route streams in. Others load when reached.
     if (std::abs(header.index - riderSection) <= 1) cacheSection(section);
+}
+
+// Flash places a section in one run of free sectors; with enough free in total the run can still be missing (free
+// sectors scattered between kept sections). Then more sections are let go, in eviction order, and the write retried.
+bool MapSectionStore::writeSectionEvictingMore(const std::shared_ptr<EncodedSection> &section) {
+    int index = section->header.index;
+    for (;;) {
+        if (storage.writeSection(index, section->encoded)) return true;
+        // Asking for one byte plans exactly the next section in eviction order.
+        std::vector<int> evictionPlan;
+        if (!planEvictions(1, index, evictionPlan)) return false;
+        removeSection(evictionPlan.front());
+    }
 }
 
 void MapSectionStore::removeSection(int index) {
     auto found = storedSections.find(index);
     if (found == storedSections.end()) return;
-    usedBytes -= found->second.encodedSize;
+    usedBytes -= found->second.storedSize;
     storedSections.erase(found);
     storage.removeSection(index);
     sectionCache.erase(std::remove_if(sectionCache.begin(), sectionCache.end(),
@@ -157,7 +156,7 @@ bool MapSectionStore::planEvictions(int bytesToFree, int insertedIndex, std::vec
     for (int index : candidates) {
         if (freedBytes >= bytesToFree) break;
         plan.push_back(index);
-        freedBytes += storedSections.at(index).encodedSize;
+        freedBytes += storedSections.at(index).storedSize;
     }
     return freedBytes >= bytesToFree;
 }

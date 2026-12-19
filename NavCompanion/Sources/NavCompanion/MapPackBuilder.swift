@@ -244,7 +244,8 @@ enum MapPackBuilder {
         return geometry
     }
 
-    /// The line clipped to the corridor's bounding box, keeping pieces with a vertex within the corridor.
+    /// The line clipped to the corridor's bounding box, keeping pieces that pass within the corridor anywhere along
+    /// them (clipping puts their ends on the box edge, outside the corridor).
     private static func findCorridorPieces(
         _ line: LineCandidate,
         origin: GeoPoint,
@@ -253,7 +254,7 @@ enum MapPackBuilder {
     ) -> [[SIMD2<Double>]] {
         let lineLocal = line.points.map { convertToMeters($0, origin: origin) }
         return RouteProjector.clipPolyline(lineLocal, toRect: corridorBounds.rect).filter { piece in
-            piece.contains { RouteProjector.calculateDistanceToPolyline($0, polyline: sliceLocal) <= corridorHalfWidthMeters }
+            RouteProjector.isPolyline(piece, within: corridorHalfWidthMeters, of: sliceLocal)
         }
     }
 

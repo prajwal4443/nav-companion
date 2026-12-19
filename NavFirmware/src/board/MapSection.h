@@ -64,9 +64,20 @@ struct SectionIndex {
     FeatureRuns labels;
 };
 
+// The bytes of one encoded section, wherever they are: a RAM copy (just received, or the PC test's storage) or flash
+// read in place. Holding `keeper` keeps `data` valid; flash bytes need no keeper and stay valid until the store
+// removes the section.
+struct SectionBytes {
+    std::shared_ptr<const void> keeper;
+    const uint8_t *data = nullptr;
+    size_t size = 0;
+
+    static SectionBytes takeOwnership(std::vector<uint8_t> bytes);
+};
+
 struct EncodedSection {
     SectionHeader header;
-    std::vector<uint8_t> encoded;
+    SectionBytes encoded;
     size_t payloadOffset = 0;
     size_t payloadLength = 0;
     SectionIndex index;

@@ -182,7 +182,42 @@ void SmoothShapes::strokePolyline(const Point *points, size_t count, float lineW
             }
             int spanFirst = std::max(firstColumn, static_cast<int>(std::ceil(spanLeft - 0.5f)));
             int spanLast = std::min(endColumn - 1, static_cast<int>(std::floor(spanRight - 0.5f)));
+            // Pixel centres certainly inside the line need no distance: within `solidDistance` of the infinite line
+            // and beside the segment (its projection between the ends). Most of a wide line's pixels are these.
+            float solidLeft = spanLeft;
+            float solidRight = spanRight;
+            float offsetRowY = centerY - start.y;
+            bool hasSolid = solidDistance > 0 && squaredLength > 0;
+            if (hasSolid && std::fabs(deltaY) > 1e-4f) {
+                float crossingX = start.x + deltaX * offsetRowY / deltaY;
+                float halfSolid = solidDistance * std::sqrt(squaredLength) / std::fabs(deltaY);
+                solidLeft = std::max(solidLeft, crossingX - halfSolid);
+                solidRight = std::min(solidRight, crossingX + halfSolid);
+            } else if (hasSolid) {
+                hasSolid = std::fabs(offsetRowY) <= solidDistance;
+            }
+            if (hasSolid && std::fabs(deltaX) > 1e-4f) {
+                // Where the projection's fraction along the segment, linear in x, is 0 and 1.
+                float fractionZeroX = start.x - offsetRowY * deltaY / deltaX;
+                float fractionOneX = fractionZeroX + squaredLength / deltaX;
+                solidLeft = std::max(solidLeft, std::min(fractionZeroX, fractionOneX));
+                solidRight = std::min(solidRight, std::max(fractionZeroX, fractionOneX));
+            } else if (hasSolid) {
+                float fraction = offsetRowY * deltaY / squaredLength;
+                hasSolid = fraction >= 0 && fraction <= 1;
+            }
+            int solidFirst = spanLast + 1;
+            int solidLast = spanLast;
+            if (hasSolid) {
+                solidFirst = std::max(spanFirst, static_cast<int>(std::ceil(solidLeft - 0.5f)));
+                solidLast = std::min(spanLast, static_cast<int>(std::floor(solidRight - 0.5f)));
+                for (int column = solidFirst; column <= solidLast; column++) rowSquaredDistances[column] = 0.0f;
+            }
             for (int column = spanFirst; column <= spanLast; column++) {
+                if (column == solidFirst && solidFirst <= solidLast) {
+                    column = solidLast;
+                    continue;
+                }
                 float offsetX = column + 0.5f - start.x;
                 float offsetY = centerY - start.y;
                 float along = squaredLength > 0 ? std::clamp((offsetX * deltaX + offsetY * deltaY) / squaredLength, 0.0f, 1.0f) : 0.0f;

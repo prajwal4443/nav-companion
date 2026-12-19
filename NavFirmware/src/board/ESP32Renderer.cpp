@@ -23,6 +23,10 @@ std::string describePoint(const PixelPoint &point) {
     return "PixelPoint(x: " + std::to_string(point.x) + ", y: " + std::to_string(point.y) + ")";
 }
 
+std::string describeSubpixelBits(uint8_t subpixelBits) {
+    return subpixelBits == 0 ? "" : ", subpixelBits: " + std::to_string(subpixelBits);
+}
+
 std::string describePoints(const std::vector<PixelPoint> &points) {
     std::string described = "[";
     for (size_t index = 0; index < points.size(); index++) {
@@ -41,10 +45,11 @@ std::string DrawCommand::describe() const {
                    ", height: " + std::to_string(height) + ", color: " + std::to_string(color) +
                    ", cornerRadius: " + std::to_string(cornerRadius) + ")";
         case Kind::FILL_POLYGON:
-            return "fillPolygon(points: " + describePoints(points) + ", color: " + std::to_string(color) + ")";
+            return "fillPolygon(points: " + describePoints(points) + ", color: " + std::to_string(color) +
+                   describeSubpixelBits(subpixelBits) + ")";
         case Kind::POLYLINE:
             return "polyline(points: " + describePoints(points) + ", width: " + std::to_string(width) +
-                   ", color: " + std::to_string(color) + ")";
+                   ", color: " + std::to_string(color) + describeSubpixelBits(subpixelBits) + ")";
         case Kind::FILL_CIRCLE:
             return "fillCircle(center: " + describePoint({x, y}) + ", radius: " + std::to_string(radius) +
                    ", color: " + std::to_string(color) + ")";
@@ -96,6 +101,8 @@ constexpr int POI_DOT_RADIUS = 2;
 constexpr int RIDER_PUCK_RADIUS = 8;
 constexpr double MIN_BUILDING_PIXELS = 3.0;
 constexpr double CULL_RADIUS_METERS = 250.0;
+// Map lines and buildings are placed in 1/16 pixel steps (DrawCommand::subpixelBits); int16 still reaches ±2047 px.
+constexpr uint8_t MAP_SUBPIXEL_BITS = 4;
 // No name anchor beyond this can be placed (the map shows about 45 m behind to 160 m ahead, and a
 // placed name reaches at most two map widths, ~650 m, sideways), so name runs beyond it are skipped.
 constexpr double LABEL_CULL_RADIUS_METERS = 800.0;
@@ -123,20 +130,22 @@ DrawCommand makeFillRect(int x, int y, int width, int height, int color, int cor
     return command;
 }
 
-DrawCommand makeFillPolygon(std::vector<PixelPoint> points, int color) {
+DrawCommand makeFillPolygon(std::vector<PixelPoint> points, int color, uint8_t subpixelBits = 0) {
     DrawCommand command;
     command.kind = DrawCommand::Kind::FILL_POLYGON;
     command.points = std::move(points);
     command.color = color;
+    command.subpixelBits = subpixelBits;
     return command;
 }
 
-DrawCommand makePolyline(std::vector<PixelPoint> points, int width, int color) {
+DrawCommand makePolyline(std::vector<PixelPoint> points, int width, int color, uint8_t subpixelBits = 0) {
     DrawCommand command;
     command.kind = DrawCommand::Kind::POLYLINE;
     command.points = std::move(points);
     command.width = width;
     command.color = color;
+    command.subpixelBits = subpixelBits;
     return command;
 }
 
@@ -261,16 +270,31 @@ PixelPoint convertToPixel(const Vector2 &point) {
     return {roundHalfAwayFromZero(point.x), roundHalfAwayFromZero(point.y)};
 }
 
-std::vector<std::vector<PixelPoint>> clipLine(const std::vector<Vector2> &points, const Viewport &viewport) {
+// The line cut to the map, in 1/2^subpixelBits pixel steps.
+std::vector<std::vector<PixelPoint>> clipLine(const std::vector<Vector2> &points, const Viewport &viewport,
+                                              uint8_t subpixelBits = 0) {
     std::vector<std::vector<PixelPoint>> pixelPieces;
     if (points.size() < 2) return pixelPieces;
+    double stepsPerPixel = 1 << subpixelBits;
     for (const std::vector<Vector2> &piece : Clipping::clipPolyline(points, viewport.mapRect)) {
         std::vector<PixelPoint> pixelPiece;
         pixelPiece.reserve(piece.size());
-        for (const Vector2 &point : piece) pixelPiece.push_back(convertToPixel(point));
+        for (const Vector2 &point : piece) pixelPiece.push_back(convertToPixel(point * stepsPerPixel));
         pixelPieces.push_back(std::move(pixelPiece));
     }
     return pixelPieces;
+}
+
+// Subpixel points back to whole pixels, for laying out names around the route.
+std::vector<PixelPoint> convertToWholePixels(const std::vector<PixelPoint> &points, uint8_t subpixelBits) {
+    std::vector<PixelPoint> wholePixels;
+    wholePixels.reserve(points.size());
+    int stepsPerPixel = 1 << subpixelBits;
+    for (const PixelPoint &point : points) {
+        wholePixels.push_back(convertToPixel({static_cast<double>(point.x) / stepsPerPixel,
+                                              static_cast<double>(point.y) / stepsPerPixel}));
+    }
+    return wholePixels;
 }
 
 // Camera coordinates of a polyline/polygon ring, or false when its first vertex is beyond `cullRadius` metres.
@@ -419,11 +443,15 @@ void clipPixelRing(const std::vector<PixelPoint> &ring, const ClipRect &rect, st
 }
 
 // The footprint (screen pixels) raised into walls and a roof, clipped to the map; false when nothing is on the map.
+// The outlines come out in MAP_SUBPIXEL_BITS steps.
 bool buildBuildingShape(const std::vector<Vector2> &footprint, const Viewport &viewport, BuildingScratch &scratch,
                         BuildingShape &shape) {
-    // Integer from here on; the lean is in 1/256 pixel steps.
-    int cameraX = static_cast<int>((viewport.mapRect.minX + viewport.mapRect.maxX) / 2);
-    int cameraY = static_cast<int>((viewport.mapRect.minY + viewport.mapRect.maxY) / 2);
+    // Integer from here on, in subpixel steps; the lean is in 1/256 steps of that.
+    constexpr int STEPS_PER_PIXEL = 1 << MAP_SUBPIXEL_BITS;
+    ClipRect stepRect{viewport.mapRect.minX * STEPS_PER_PIXEL, viewport.mapRect.minY * STEPS_PER_PIXEL,
+                      viewport.mapRect.maxX * STEPS_PER_PIXEL, viewport.mapRect.maxY * STEPS_PER_PIXEL};
+    int cameraX = static_cast<int>((stepRect.minX + stepRect.maxX) / 2);
+    int cameraY = static_cast<int>((stepRect.minY + stepRect.maxY) / 2);
     constexpr int LEAN_STEPS = 256;
     int leanSteps = static_cast<int>(BUILDING_LEAN_FRACTION * LEAN_STEPS);
     scratch.footprint.clear();
@@ -431,7 +459,7 @@ bool buildBuildingShape(const std::vector<Vector2> &footprint, const Viewport &v
     int sumX = 0;
     int sumY = 0;
     for (const Vector2 &point : footprint) {
-        PixelPoint pixel = convertToPixel(point);
+        PixelPoint pixel = convertToPixel(point * static_cast<double>(STEPS_PER_PIXEL));
         scratch.footprint.push_back(pixel);
         scratch.roof.push_back({pixel.x + (pixel.x - cameraX) * leanSteps / LEAN_STEPS,
                                 pixel.y + (pixel.y - cameraY) * leanSteps / LEAN_STEPS});
@@ -441,10 +469,10 @@ bool buildBuildingShape(const std::vector<Vector2> &footprint, const Viewport &v
     scratch.outline.assign(scratch.footprint.begin(), scratch.footprint.end());
     scratch.outline.insert(scratch.outline.end(), scratch.roof.begin(), scratch.roof.end());
     calculateConvexHull(scratch.outline, scratch.hull);
-    clipPixelRing(scratch.hull, viewport.mapRect, scratch.clipped, scratch.clipScratch);
+    clipPixelRing(scratch.hull, stepRect, scratch.clipped, scratch.clipScratch);
     if (scratch.clipped.empty()) return false;
     shape.walls = scratch.clipped;
-    clipPixelRing(scratch.roof, viewport.mapRect, scratch.clipped, scratch.clipScratch);
+    clipPixelRing(scratch.roof, stepRect, scratch.clipped, scratch.clipScratch);
     shape.roof = scratch.clipped;
     int count = static_cast<int>(footprint.size());
     int offsetX = sumX / count - cameraX;
@@ -850,11 +878,14 @@ DrawList buildMapLayer(MapSectionStore &store, const RiderPose &pose, const Disp
                 if (!convertNearbyToCamera(localPoints, visible, viewport, CULL_RADIUS_METERS, cameraPoints)) continue;
                 bool isMajor = roadClass == 0;
                 int width = (isMajor ? 5 : 3) * scale;
-                for (std::vector<PixelPoint> &piece : clipLine(projectCameraPoints(cameraPoints, viewport), viewport)) {
+                for (std::vector<PixelPoint> &piece :
+                     clipLine(projectCameraPoints(cameraPoints, viewport), viewport, MAP_SUBPIXEL_BITS)) {
                     if (isMajor) {
-                        majorRoadCommands.push_back(makePolyline(std::move(piece), width, ESP32Palette::MAJOR_ROAD));
+                        majorRoadCommands.push_back(
+                            makePolyline(std::move(piece), width, ESP32Palette::MAJOR_ROAD, MAP_SUBPIXEL_BITS));
                     } else {
-                        minorRoadCommands.push_back(makePolyline(std::move(piece), width, ESP32Palette::MINOR_ROAD));
+                        minorRoadCommands.push_back(
+                            makePolyline(std::move(piece), width, ESP32Palette::MINOR_ROAD, MAP_SUBPIXEL_BITS));
                     }
                 }
             }
@@ -886,15 +917,19 @@ DrawList buildMapLayer(MapSectionStore &store, const RiderPose &pose, const Disp
         std::vector<Vector2> passedCamera;
         std::vector<Vector2> aheadCamera;
         splitRouteAtRider(routeCamera, visible.section->header.index - pose.sectionIndex, passedCamera, aheadCamera);
-        for (std::vector<PixelPoint> &piece : clipLine(projectCameraPoints(passedCamera, viewport), viewport)) {
-            routePieces.push_back(piece);
-            passedRouteCasingCommands.push_back(makePolyline(piece, 9 * scale, ESP32Palette::PASSED_ROUTE_CASING));
-            passedRouteCommands.push_back(makePolyline(std::move(piece), 6 * scale, ESP32Palette::PASSED_ROUTE));
+        for (std::vector<PixelPoint> &piece :
+             clipLine(projectCameraPoints(passedCamera, viewport), viewport, MAP_SUBPIXEL_BITS)) {
+            routePieces.push_back(convertToWholePixels(piece, MAP_SUBPIXEL_BITS));
+            passedRouteCasingCommands.push_back(
+                makePolyline(piece, 9 * scale, ESP32Palette::PASSED_ROUTE_CASING, MAP_SUBPIXEL_BITS));
+            passedRouteCommands.push_back(
+                makePolyline(std::move(piece), 6 * scale, ESP32Palette::PASSED_ROUTE, MAP_SUBPIXEL_BITS));
         }
-        for (std::vector<PixelPoint> &piece : clipLine(projectCameraPoints(aheadCamera, viewport), viewport)) {
-            routePieces.push_back(piece);
-            routeCasingCommands.push_back(makePolyline(piece, 9 * scale, ESP32Palette::ROUTE_CASING));
-            routeCommands.push_back(makePolyline(std::move(piece), 6 * scale, ESP32Palette::ROUTE));
+        for (std::vector<PixelPoint> &piece :
+             clipLine(projectCameraPoints(aheadCamera, viewport), viewport, MAP_SUBPIXEL_BITS)) {
+            routePieces.push_back(convertToWholePixels(piece, MAP_SUBPIXEL_BITS));
+            routeCasingCommands.push_back(makePolyline(piece, 9 * scale, ESP32Palette::ROUTE_CASING, MAP_SUBPIXEL_BITS));
+            routeCommands.push_back(makePolyline(std::move(piece), 6 * scale, ESP32Palette::ROUTE, MAP_SUBPIXEL_BITS));
         }
     }
     long labelsStartedAtMicros = readSteadyMicros();
@@ -908,8 +943,10 @@ DrawList buildMapLayer(MapSectionStore &store, const RiderPose &pose, const Disp
     DrawList commands;
     while (!buildingShapes.empty()) {
         BuildingShape &shape = buildingShapes.front();
-        commands.push_back(makeFillPolygon(std::move(shape.walls), ESP32Palette::BUILDING_WALL));
-        if (!shape.roof.empty()) commands.push_back(makeFillPolygon(std::move(shape.roof), ESP32Palette::BUILDING_ROOF));
+        commands.push_back(makeFillPolygon(std::move(shape.walls), ESP32Palette::BUILDING_WALL, MAP_SUBPIXEL_BITS));
+        if (!shape.roof.empty()) {
+            commands.push_back(makeFillPolygon(std::move(shape.roof), ESP32Palette::BUILDING_ROOF, MAP_SUBPIXEL_BITS));
+        }
         buildingShapes.pop_front();
     }
     appendCommands(commands, std::move(minorRoadCommands));

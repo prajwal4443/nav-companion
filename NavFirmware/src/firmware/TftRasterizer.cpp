@@ -15,11 +15,14 @@ constexpr float DEGREES_TO_RADIANS = 3.14159265f / 180.0f;
 }  // namespace
 
 TftRasterizer::TftRasterizer(lgfx::LGFX_Device &display, int bandHeight)
-    : display(display), band(&display), bandHeight(bandHeight) {}
+    : display(display), firstBand(&display), secondBand(&display), bandHeight(bandHeight) {}
 
 bool TftRasterizer::allocateBand() {
-    band.setColorDepth(16);
-    if (band.createSprite(display.width(), bandHeight) == nullptr) return false;
+    for (lgfx::LGFX_Sprite *sprite : {&firstBand, &secondBand}) {
+        sprite->setColorDepth(16);
+        if (sprite->createSprite(display.width(), bandHeight) == nullptr) return false;
+    }
+    band = &firstBand;
     // The fonts read their glyph bitmaps straight from flash; only their small glyph tables go in RAM, for good.
     textFonts.push_back(&fonts::Font0);
     for (const SmoothFontData &fontData : SMOOTH_FONTS) {
@@ -35,19 +38,22 @@ bool TftRasterizer::allocateBand() {
 
 void TftRasterizer::drawFrame(const board::DrawList &commands, RowSink screenshotSink) {
     display.startWrite();
+    display.waitDMA();
     for (bandTop = 0; bandTop < display.height(); bandTop += bandHeight) {
-        // The previous band may still be going out by DMA from this same buffer; clearing it early blanks its last rows.
-        display.waitDMA();
-        band.fillScreen(TFT_BLACK);
-        smoothShapes.setTarget(static_cast<uint16_t *>(band.getBuffer()), display.width(), bandTop,
+        // Two buffers, taken in turn: this band is drawn while the previous one goes out by DMA from the other. This
+        // one's own last push finished before the previous band's push started.
+        band = band == &firstBand ? &secondBand : &firstBand;
+        band->fillScreen(TFT_BLACK);
+        smoothShapes.setTarget(static_cast<uint16_t *>(band->getBuffer()), display.width(), bandTop,
                                std::min(bandHeight, static_cast<int>(display.height()) - bandTop));
         for (const DrawCommand &command : commands) {
             if (isInBand(command)) executeCommand(command);
         }
-        band.pushSprite(0, bandTop);
+        display.waitDMA();
+        band->pushSprite(0, bandTop);
         if (screenshotSink != nullptr) {
             // The sprite keeps pixels in the panel's byte order (high byte first), so its memory is the screenshot.
-            const uint8_t *bandBytes = static_cast<const uint8_t *>(band.getBuffer());
+            const uint8_t *bandBytes = static_cast<const uint8_t *>(band->getBuffer());
             size_t rowBytes = display.width() * 2;
             int visibleRows = std::min(bandHeight, static_cast<int>(display.height()) - bandTop);
             for (int bandRow = 0; bandRow < visibleRows; bandRow++) {
@@ -75,6 +81,9 @@ bool TftRasterizer::isInBand(const DrawCommand &command) const {
                 top = std::min(top, static_cast<int>(point.y));
                 bottom = std::max(bottom, static_cast<int>(point.y));
             }
+            // Subpixel steps to whole pixels, rounded outwards.
+            top = top >> command.subpixelBits;
+            bottom = (bottom >> command.subpixelBits) + 1;
             int halfWidth = command.kind == DrawCommand::Kind::POLYLINE ? command.width / 2 + 1 : 1;
             top -= halfWidth;
             bottom += halfWidth;
@@ -103,15 +112,15 @@ void TftRasterizer::executeCommand(const DrawCommand &command) {
             if (command.cornerRadius > 0) {
                 smoothShapes.fillRoundRect(command.x, command.y, command.width, command.height, command.cornerRadius, color);
             } else {
-                band.fillRect(command.x, command.y - bandTop, command.width, command.height, color);
+                band->fillRect(command.x, command.y - bandTop, command.width, command.height, color);
             }
             break;
         case DrawCommand::Kind::FILL_POLYGON:
-            convertToPixelCentres(command.points);
+            convertToPixelCentres(command.points, command.subpixelBits);
             smoothShapes.fillPolygon(scratchPoints.data(), scratchPoints.size(), color);
             break;
         case DrawCommand::Kind::POLYLINE:
-            convertToPixelCentres(command.points);
+            convertToPixelCentres(command.points, command.subpixelBits);
             smoothShapes.strokePolyline(scratchPoints.data(), scratchPoints.size(), static_cast<float>(command.width), color);
             break;
         case DrawCommand::Kind::FILL_CIRCLE:
@@ -127,10 +136,14 @@ void TftRasterizer::executeCommand(const DrawCommand &command) {
     }
 }
 
-// Command points are whole pixels; the shapes take continuous coordinates, where a pixel's centre is +0.5.
-void TftRasterizer::convertToPixelCentres(const std::vector<board::PixelPoint> &points) {
+// Command points are pixels (in 1/2^subpixelBits steps) naming pixel centres; the shapes take continuous
+// coordinates, where a pixel's centre is +0.5.
+void TftRasterizer::convertToPixelCentres(const std::vector<board::PixelPoint> &points, uint8_t subpixelBits) {
+    float pixelsPerStep = 1.0f / static_cast<float>(1 << subpixelBits);
     scratchPoints.clear();
-    for (const board::PixelPoint &point : points) scratchPoints.push_back({point.x + 0.5f, point.y + 0.5f});
+    for (const board::PixelPoint &point : points) {
+        scratchPoints.push_back({point.x * pixelsPerStep + 0.5f, point.y * pixelsPerStep + 0.5f});
+    }
 }
 
 void TftRasterizer::drawText(const DrawCommand &command) {
@@ -141,24 +154,24 @@ void TftRasterizer::drawText(const DrawCommand &command) {
     // (6 px per character at size 8), so placed names never overlap. Font0 is the fallback for tiny text.
     const lgfx::IFont *chosenFont = &fonts::Font0;
     for (const lgfx::IFont *font : textFonts) {
-        band.setFont(font);
-        band.setTextSize(1);
-        bool fitsHeight = band.fontHeight() <= command.size * 1.25f;
-        bool fitsWidth = band.textWidth(command.text.c_str()) <= reservedWidth + 1;
+        band->setFont(font);
+        band->setTextSize(1);
+        bool fitsHeight = band->fontHeight() <= command.size * 1.25f;
+        bool fitsWidth = band->textWidth(command.text.c_str()) <= reservedWidth + 1;
         if (fitsHeight && fitsWidth) chosenFont = font;
     }
     if (command.text.find_first_not_of(CLOCK_FONT_CHARACTERS) == std::string::npos) {
-        band.setFont(clockFont);
-        band.setTextSize(1);
-        if (band.fontHeight() <= command.size * 1.25f && band.textWidth(command.text.c_str()) <= reservedWidth + 1) {
+        band->setFont(clockFont);
+        band->setTextSize(1);
+        if (band->fontHeight() <= command.size * 1.25f && band->textWidth(command.text.c_str()) <= reservedWidth + 1) {
             chosenFont = clockFont;
         }
     }
-    band.setFont(chosenFont);
-    band.setTextSize(1);
-    band.setTextColor(static_cast<uint16_t>(command.color));
-    band.setTextDatum(isLeftAligned ? lgfx::middle_left : lgfx::middle_center);
-    band.drawString(command.text.c_str(), command.x, command.y - bandTop);
+    band->setFont(chosenFont);
+    band->setTextSize(1);
+    band->setTextColor(static_cast<uint16_t>(command.color));
+    band->setTextDatum(isLeftAligned ? lgfx::middle_left : lgfx::middle_center);
+    band->drawString(command.text.c_str(), command.x, command.y - bandTop);
 }
 
 // Simple white arrows inside a size × size box at the origin, designed on a 22 × 22 grid (as the stand-in draws them).
@@ -186,7 +199,7 @@ void TftRasterizer::drawTurnIcon(TurnCode turn, int originX, int originY, int si
                     int squareLeft = static_cast<int>(std::lround(left + (5 + column * 4) * unit));
                     int squareTop = static_cast<int>(std::lround(top + (2 + row * 4) * unit));
                     int squareSize = static_cast<int>(std::lround(4 * unit));
-                    band.fillRect(squareLeft, squareTop - bandTop, squareSize, squareSize, TFT_WHITE);
+                    band->fillRect(squareLeft, squareTop - bandTop, squareSize, squareSize, TFT_WHITE);
                 }
             }
             break;
