@@ -1,1 +1,1 @@
-NavFirmware/build.sh copies the board's firmware image here (NavFirmware.bin, not in git); the app installs it over Bluetooth from Settings > Board firmware.
+NavFirmware/build.sh copies the board's firmware image here (NavFirmware.bin, not in git); the app installs it over Bluetooth from Settings > Board firmware. It also writes BuildTag.txt (not in git): the version and commit the app and firmware were built from.

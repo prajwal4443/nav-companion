@@ -17,12 +17,15 @@ enum BoardControl {
     /// Image size u32 little-endian, then its MD5 as 32 lowercase hex characters.
     static let firmwareBegin: UInt8 = 0x10
     static let firmwareAbort: UInt8 = 0x12
-    /// The running firmware's MD5 as 32 lowercase hex characters.
+    /// The running firmware's MD5 as 32 lowercase hex characters, then its build tag ("0.5 (618b532, 2026-12-20)";
+    /// absent on firmware before 0.5).
     static let boardInfo: UInt8 = 0x81
     /// state u8, error u8, next offset the board needs u32.
     static let firmwareStatus: UInt8 = 0x82
     /// The rider tapped a recent place on the board: its index in the list sent last.
     static let recentPlaceChosen: UInt8 = 0x83
+    /// The board's state once a second, as space-separated key=value text, for the ride log.
+    static let boardLog: UInt8 = 0x84
     /// The board takes control messages up to this long, and lists this many recent places.
     static let maxMessageBytes = 100
     static let maxRecentPlaces = 5

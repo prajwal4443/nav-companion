@@ -85,7 +85,7 @@ struct PhoneClock {
 // Messages on the board-control characteristic; the first byte says which. Phone -> board: PHONE_STATUS, BRIGHTNESS,
 // RECENT_PLACE, ROUTE_FAILED, FIRMWARE_BEGIN and FIRMWARE_ABORT (the image itself goes on the firmware-data
 // characteristic, and the board finishes on its own at the last byte). Board -> phone (read, notify): BOARD_INFO,
-// FIRMWARE_STATUS and RECENT_PLACE_CHOSEN.
+// FIRMWARE_STATUS, RECENT_PLACE_CHOSEN and BOARD_LOG.
 namespace BoardControl {
 constexpr uint8_t PHONE_STATUS = 0x01;
 // The backlight (board::BacklightSchedule): day percent u8, night percent u8 (0 = no night dimming), sunrise and
@@ -98,12 +98,16 @@ constexpr uint8_t ROUTE_FAILED = 0x04;
 // size u32, then the image's MD5 as 32 lowercase hex characters.
 constexpr uint8_t FIRMWARE_BEGIN = 0x10;
 constexpr uint8_t FIRMWARE_ABORT = 0x12;
-// The running firmware's MD5 as 32 lowercase hex characters (the app compares it with the image it carries).
+// The running firmware's MD5 as 32 lowercase hex characters (the app compares it with the image it carries), then
+// its build tag, e.g. "0.5 (618b532, 2026-12-20)" (see build.sh).
 constexpr uint8_t BOARD_INFO = 0x81;
 // state u8, error u8, next offset the board needs u32.
 constexpr uint8_t FIRMWARE_STATUS = 0x82;
 // The rider tapped a recent place: its index u8 in the list the app sent last.
 constexpr uint8_t RECENT_PLACE_CHOSEN = 0x83;
+// The board's state, once a second while a phone is connected, for the app's ride log: space-separated key=value
+// pairs, UTF-8, cut to the link's MTU. Notify only (longer than MAX_MESSAGE_BYTES, which bounds the phone's writes).
+constexpr uint8_t BOARD_LOG = 0x84;
 constexpr size_t MAX_MESSAGE_BYTES = 100;
 }  // namespace BoardControl
 

@@ -16,6 +16,11 @@ struct SettingsSheet: View {
                 }
                 boardFirmwareSection
                 mapDataSection
+                Section {
+                    NavigationLink("Ride logs") { RideLogList() }
+                } footer: {
+                    Text("App \(BuildTag.app)")
+                }
             }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
@@ -100,8 +105,9 @@ struct SettingsSheet: View {
         let updater = session.firmwareUpdater
         let boardMD5 = session.bleManager.boardFirmwareMD5
         return Section {
-            LabeledContent("On the board", value: boardMD5.map { String($0.prefix(8)) } ?? "Unknown")
-            LabeledContent("In this app", value: updater.bundledMD5.map { String($0.prefix(8)) } ?? "None")
+            LabeledContent("On the board", value: session.bleManager.boardBuildTag
+                ?? boardMD5.map { "before 0.5 (\($0.prefix(8)))" } ?? "Unknown")
+            LabeledContent("In this app", value: updater.bundledMD5 == nil ? "None" : BuildTag.app)
             switch updater.phase {
             case .sending:
                 ProgressView(value: updater.sentFraction) {
@@ -227,5 +233,42 @@ struct SettingsSheet: View {
     private func describeGPS() -> String {
         guard let location = session.locationAndSim.latestLocation else { return "Waiting for fix" }
         return "± \(Int(location.horizontalAccuracy)) m, \(Int(max(location.speed, 0) * 3.6)) km/h"
+    }
+}
+
+/// The ride logs (RideLog), newest first, each shared as a file; also in the Files app under On My iPhone.
+struct RideLogList: View {
+    @State private var files = RideLog.listFiles()
+    @State private var isConfirmingDelete = false
+
+    var body: some View {
+        Form {
+            Section {
+                if files.isEmpty {
+                    Text("No logs yet").foregroundStyle(.secondary)
+                }
+                ForEach(files, id: \.url) { file in
+                    ShareLink(item: file.url) {
+                        LabeledContent(file.url.deletingPathExtension().lastPathComponent,
+                                       value: ByteCountFormatter.string(fromByteCount: Int64(file.bytes), countStyle: .file))
+                    }
+                }
+            } footer: {
+                Text("One file a day: the board's state and the phone's position every second while connected or "
+                     + "navigating, plus link, reroute and audio events. Older files are deleted past "
+                     + "\(RideLog.maxTotalBytes / 1024 / 1024) MB.")
+            }
+            if !files.isEmpty {
+                Button("Delete all logs", role: .destructive) { isConfirmingDelete = true }
+            }
+        }
+        .navigationTitle("Ride logs")
+        .refreshable { files = RideLog.listFiles() }
+        .confirmationDialog("Delete all ride logs?", isPresented: $isConfirmingDelete, titleVisibility: .visible) {
+            Button("Delete", role: .destructive) {
+                RideLog.deleteAllFiles()
+                files = RideLog.listFiles()
+            }
+        }
     }
 }

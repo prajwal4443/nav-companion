@@ -30,6 +30,13 @@ final class SpokenGuidance: NSObject {
         synthesizer.stopSpeaking(at: .immediate)
     }
 
+    /// Said when a new route replaces the one the rider left.
+    func announceRerouting() {
+        guard !isMuted else { return }
+        reset()
+        speak("Rerouting")
+    }
+
     func announceIfNeeded(maneuver: RouteManeuver?, distanceMeters: Double) {
         guard !isMuted, let maneuver else { return }
         let stage: String

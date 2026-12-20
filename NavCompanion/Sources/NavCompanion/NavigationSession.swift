@@ -10,11 +10,21 @@ struct BoardTrip {
     let routes: [MKRoute]
 }
 
+/// A route that replaced the one the rider left, for the map screen to draw instead.
+struct Reroute {
+    let id = UUID()
+    let route: MKRoute
+}
+
 /// The 1 Hz loop: rider state -> snap to route -> heading-up projection -> packet -> BLE + virtual display.
 @MainActor
 @Observable
 final class NavigationSession {
     static let offRouteThresholdMeters = 40.0
+    /// Off route this long (real GPS only) and a new route is asked for, from where the rider is to the same end.
+    static let rerouteAfterOffRouteSeconds = 6.0
+    /// The least time between two reroute requests (when one fails, e.g. without network, or the rider stays off).
+    static let rerouteRetrySeconds = 20.0
     /// How far the displayed heading moves toward the road direction each second (smooths rotation).
     static let headingSmoothingWeight = 0.6
     /// Navigation ends by itself this close to the destination, which also turns background GPS off.
@@ -48,6 +58,12 @@ final class NavigationSession {
     private(set) var riderPosition: GeoPoint?
     private(set) var headingDegrees: Double?
     private(set) var isOffRoute = false
+    /// True while a new route is being fetched after the rider left the route.
+    private(set) var isRerouting = false
+    /// The latest new route after leaving the route (nil until one).
+    private(set) var latestReroute: Reroute?
+    private var offRouteSince: Date?
+    private var lastRerouteRequestAt: Date?
     private(set) var emittedPacketsPerSecond = 0.0
     private(set) var frameError: String?
     /// How many nearby roads fit into the last packet (nil before the first packet).
@@ -75,6 +91,7 @@ final class NavigationSession {
         phoneStatusReporter = PhoneStatusReporter(bleManager: bleManager)
         bleManager.setBoardRecentPlaces(recentPlaces.places)
         bleManager.onRecentPlaceChosen = { [weak self] place in self?.startTripFromBoard(to: place) }
+        RideLog.start()
         bleManager.activate()
         phoneStatusReporter.start()
     }
@@ -125,14 +142,18 @@ final class NavigationSession {
         lastSnapSegment = nil
         headingDegrees = nil
         isOffRoute = false
+        offRouteSince = nil
         locationAndSim.resetMockRide()
         roadFetcher.prefetchTiles(along: route)
         startMapPack(for: route)
+        RideLog.record("nav", "route loaded: \(Int(route.totalDistance)) m, \(route.maneuvers.count) maneuvers")
     }
 
     func startNavigation() {
         guard let routePath, tickTask == nil else { return }
         isNavigating = true
+        lastRerouteRequestAt = nil
+        RideLog.record("nav", "started")
         locationAndSim.setBackgroundUpdatesEnabled(true)
         spokenGuidance.reset()
         // Retries any route tiles whose download failed since the route was calculated (saved ones are skipped).
@@ -150,6 +171,7 @@ final class NavigationSession {
     }
 
     func stopNavigation() {
+        if isNavigating { RideLog.record("nav", "stopped") }
         tickTask?.cancel()
         tickTask = nil
         isNavigating = false
@@ -221,6 +243,7 @@ final class NavigationSession {
         let totalBytes = sections.reduce(0) { $0 + MapSectionCodec.encodeSection($1).count }
         let routeKilometers = max(route.totalDistance / 1000, 0.001)
         mapPackSummary = "\(sections.count) sections, \(totalBytes / 1024) KB (\(Int(Double(totalBytes) / 1024 / routeKilometers)) KB/km)"
+        RideLog.record("map", "pack built: \(mapPackSummary ?? "")\(mapPackError.map { "; \($0)" } ?? "")")
     }
 
     nonisolated private static func buildSections(
@@ -294,6 +317,12 @@ final class NavigationSession {
         riderPosition = displayedPosition
         let isMock = rider.simulatedDistanceAlongRoute != nil
         AppLog.tick.notice("tick mock=\(isMock, privacy: .public) along=\(Int(distanceAlongRoute), privacy: .public)/\(Int(route.totalDistance), privacy: .public)m offRoute=\(self.isOffRoute, privacy: .public) target=\(Int(targetHeading), privacy: .public) heading=\(Int(smoothedHeading), privacy: .public) speed=\(Int(rider.speedMetersPerSecond * 3.6), privacy: .public)")
+        RideLog.record("nav", String(
+            format: "lat=%.6f lon=%.6f acc=%.0f kmh=%.0f along=%.0f/%.0f off=%.0f mode=%@ heading=%.0f%@",
+            rider.position.latitude, rider.position.longitude, locationAndSim.latestLocation?.horizontalAccuracy ?? -1,
+            rider.speedMetersPerSecond * 3.6, distanceAlongRoute, route.totalDistance, offRouteMeters,
+            liveMode == .map ? "map" : "pixels", smoothedHeading, isMock ? " mock" : ""))
+        if !isMock { rerouteIfStillOffRoute(from: rider.position, now: now) }
         roadFetcher.requestMissingTiles(around: displayedPosition)
         updateProgress(route: route, distanceAlongRoute: distanceAlongRoute, speedKmh: rider.speedMetersPerSecond * 3.6)
 
@@ -322,6 +351,46 @@ final class NavigationSession {
             simulatedESP32.receiveLivePacket(packet)
         } catch {
             frameError = "Packet encoding failed: \(error)"
+        }
+    }
+
+    // MARK: - Rerouting
+
+    /// Asks for a new route once the rider has been off route for `rerouteAfterOffRouteSeconds`, at most every
+    /// `rerouteRetrySeconds`. The new route goes from the rider to the old route's end and replaces it without
+    /// stopping navigation; the board gets the new route's map as it would for a new trip.
+    private func rerouteIfStillOffRoute(from position: GeoPoint, now: Date) {
+        guard isOffRoute else {
+            offRouteSince = nil
+            return
+        }
+        let since = offRouteSince ?? now
+        offRouteSince = since
+        guard !isRerouting, now.timeIntervalSince(since) >= Self.rerouteAfterOffRouteSeconds,
+              lastRerouteRequestAt.map({ now.timeIntervalSince($0) >= Self.rerouteRetrySeconds }) ?? true,
+              let route = routePath, let destination = route.points.last else { return }
+        isRerouting = true
+        lastRerouteRequestAt = now
+        RideLog.record("nav", "off route \(Int(now.timeIntervalSince(since))) s: rerouting")
+        let start = MKMapItem(placemark: MKPlacemark(coordinate: CLLocationCoordinate2D(latitude: position.latitude, longitude: position.longitude)))
+        let end = MKMapItem(placemark: MKPlacemark(coordinate: CLLocationCoordinate2D(latitude: destination.latitude, longitude: destination.longitude)))
+        Task {
+            defer { isRerouting = false }
+            do {
+                let routes = try await RoutePlanner.calculateRoutes(from: start, to: end)
+                // Stopped, or another route started, while this one was being fetched.
+                guard isNavigating, routePath?.points.last == destination else {
+                    RideLog.record("nav", "reroute dropped: navigation changed meanwhile")
+                    return
+                }
+                let newRoute = RoutePlanner.buildRoutePath(from: routes[0])
+                loadRoute(newRoute, expectedTravelTime: routes[0].expectedTravelTime)
+                latestReroute = Reroute(route: routes[0])
+                spokenGuidance.announceRerouting()
+                RideLog.record("nav", "rerouted: \(Int(newRoute.totalDistance)) m")
+            } catch {
+                RideLog.record("nav", "reroute failed: \(error.localizedDescription)")
+            }
         }
     }
 

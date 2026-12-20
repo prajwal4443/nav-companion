@@ -135,8 +135,9 @@ std::vector<std::string> listNameVariants(const std::string &name, int maxCharac
 std::string formatTurnDistance(int meters, TurnCode turn);
 std::string formatDistance(int meters);
 std::string formatDuration(int seconds);
-// "HH:mm" packet clock plus the remaining seconds, as a 24-hour "HH:mm" arrival time; empty when unparsable.
-std::string calculateArrivalTime(const std::string &clock, int remainingSeconds);
+// "HH:mm" packet clock plus the remaining seconds, as an arrival time in the phone's 12/24-hour style ("1:05" or
+// "13:05", no AM/PM); empty when unparsable.
+std::string calculateArrivalTime(const std::string &clock, int remainingSeconds, bool uses24HourClock);
 }  // namespace ESP32Renderer
 
 }  // namespace board

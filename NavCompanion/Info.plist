@@ -20,6 +20,11 @@
             </array>
         </dict>
     </array>
+    <!-- The ride logs (Documents/RideLogs) show in the Files app under On My iPhone > NavCompanion. -->
+    <key>UIFileSharingEnabled</key>
+    <true/>
+    <key>LSSupportsOpeningDocumentsInPlace</key>
+    <true/>
     <key>UIBackgroundModes</key>
     <array>
         <string>location</string>

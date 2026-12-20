@@ -20,6 +20,7 @@
 #include <freertos/task.h>
 #include <esp_heap_caps.h>
 #include <esp_ota_ops.h>
+#include <esp_system.h>
 
 #include <NimBLEDevice.h>
 #include <Preferences.h>
@@ -34,6 +35,12 @@
 #include "src/firmware/NavDisplay.h"
 #include "src/firmware/TftRasterizer.h"
 #include "src/firmware/TouchInput.h"
+// The build tag build.sh writes ("0.5 (618b532, 2026-12-20)"); not in git.
+#if __has_include("src/firmware/BuildTag.h")
+#include "src/firmware/BuildTag.h"
+#else
+#define BUILD_TAG "unknown build"
+#endif
 
 namespace {
 
@@ -359,8 +366,29 @@ size_t lowMemoryFreeBytes = LOW_MEMORY_FREE_BYTES;
 uint32_t buildingsOffUntilMillis = 0;
 uint32_t buildingsOffMillis = BUILDINGS_OFF_FIRST_MILLIS;
 
+// What the guard saw since the last report: the lowest free RAM and largest block mid-frame, and how many of its
+// checks found each limit crossed (free RAM first). Tells a frame that needs too much RAM from a fragmented heap.
+struct GuardReport {
+    size_t lowestFreeBytes = SIZE_MAX;
+    size_t lowestLargestBlockBytes = SIZE_MAX;
+    int lowFreeChecks = 0;
+    int lowBlockChecks = 0;
+};
+GuardReport guardReport;
+
 bool isHeapNearlyExhausted() {
-    return ESP.getFreeHeap() < lowMemoryFreeBytes || ESP.getMaxAllocHeap() < LOW_MEMORY_LARGEST_BLOCK_BYTES;
+    size_t freeBytes = ESP.getFreeHeap();
+    size_t largestBlockBytes = ESP.getMaxAllocHeap();
+    guardReport.lowestFreeBytes = std::min(guardReport.lowestFreeBytes, freeBytes);
+    guardReport.lowestLargestBlockBytes = std::min(guardReport.lowestLargestBlockBytes, largestBlockBytes);
+    bool isFreeLow = freeBytes < lowMemoryFreeBytes;
+    bool isBlockLow = largestBlockBytes < LOW_MEMORY_LARGEST_BLOCK_BYTES;
+    if (isFreeLow) {
+        guardReport.lowFreeChecks++;
+    } else if (isBlockLow) {
+        guardReport.lowBlockChecks++;
+    }
+    return isFreeLow || isBlockLow;
 }
 
 bool isPreviousFrameTaken() {
@@ -376,6 +404,57 @@ void handOffFrame(board::DrawList &commands) {
     commands = {};
     hasReadyCommands = true;
     xSemaphoreGive(handoffMutex);
+}
+
+// Why the board last started: a restart mid-ride (brownout, crash, watchdog) shows up in every ride-log line.
+const char *describeResetReason() {
+    switch (esp_reset_reason()) {
+        case ESP_RST_POWERON: return "poweron";
+        case ESP_RST_SW: return "software";
+        case ESP_RST_PANIC: return "crash";
+        case ESP_RST_INT_WDT:
+        case ESP_RST_TASK_WDT:
+        case ESP_RST_WDT: return "watchdog";
+        case ESP_RST_BROWNOUT: return "brownout";
+        case ESP_RST_DEEPSLEEP: return "deepsleep";
+        case ESP_RST_EXT: return "external";
+        default: return "other";
+    }
+}
+
+// A guard reading for the logs; 0 when no frame asked since the last report.
+unsigned describeGuardBytes(size_t bytes) { return bytes == SIZE_MAX ? 0 : static_cast<unsigned>(bytes); }
+
+// The BOARD_LOG line (see BoardControl::BOARD_LOG), from the same numbers as the serial report.
+void sendBoardLog(int framesPerSecond, unsigned long buildMillis, unsigned long drawMillis) {
+    if (bleLink.connectedCount == 0) return;
+    char line[384];
+    int length = std::snprintf(
+        line, sizeof line,
+        "up=%lu reset=%s nav=%d mode=%s fps=%d build=%lu draw=%lu cmds=%u heap=%lu minheap=%lu block=%lu trimmed=%d bldg=%d "
+        "gfree=%u gblock=%u glowfree=%d glowblock=%d "
+        "oomr=%d oomb=%d sections=%d freekb=%d flashfail=%d pkts=%d bad=%d chunks=%d dropped=%d mtu=%d adv=%d "
+        "ancs=%d nev=%d nshown=%d ndrop=%d music=%d mdrop=%d",
+        static_cast<unsigned long>(millis() / 1000), describeResetReason(), core->isNavigating(readClockSeconds()) ? 1 : 0,
+        !core->latestFrame ? "none" : core->latestFrame->mode == board::NavMode::MAP ? "map" : "pixels", framesPerSecond,
+        buildMillis, drawMillis, static_cast<unsigned>(builderStats.lastCommandCount),
+        static_cast<unsigned long>(ESP.getFreeHeap()), static_cast<unsigned long>(ESP.getMinFreeHeap()),
+        static_cast<unsigned long>(ESP.getMaxAllocHeap()), builderStats.trimmedFrameCount,
+        board::ESP32Renderer::areBuildingsShown ? 1 : 0, describeGuardBytes(guardReport.lowestFreeBytes),
+        describeGuardBytes(guardReport.lowestLargestBlockBytes), guardReport.lowFreeChecks, guardReport.lowBlockChecks,
+        receiveOutOfMemoryCount, buildOutOfMemoryCount,
+        core->store.countStoredSections(), core->store.calculateFreeBytes() / 1024, sectionStorage.countFailedWrites(),
+        bleLink.livePacketCount.load(), builderStats.rejectedPacketCount, bleLink.mapChunkCount.load(),
+        bleLink.droppedWriteCount.load(), bleLink.negotiatedMtu.load(), bleLink.advertisingRestartCount.load(),
+        static_cast<int>(bleLink.phoneNotifications.state.load()), bleLink.phoneNotifications.eventCount.load(),
+        bleLink.phoneNotifications.receivedCount.load(), bleLink.phoneNotifications.droppedCount.load(),
+        bleLink.phoneMedia.isReady ? 1 : 0, bleLink.phoneMedia.droppedCount.load());
+    // A notification carries at most MTU - 3 bytes; the type byte takes one. The most telling fields come first.
+    size_t maxTextBytes = static_cast<size_t>(std::max(bleLink.negotiatedMtu.load() - 4, 0));
+    size_t textBytes = std::min({static_cast<size_t>(std::max(length, 0)), sizeof line - 1, maxTextBytes});
+    std::vector<uint8_t> message{board::BoardControl::BOARD_LOG};
+    message.insert(message.end(), line, line + textBytes);
+    bleLink.notifyControl(message);
 }
 
 // One line a second on USB serial: the same facts the stand-in shows under its screen, plus timing and RAM.
@@ -405,8 +484,11 @@ void reportOnSerial() {
         static_cast<unsigned>(largestFailedAllocationBytes),
         bleLink.isPhoneInputPaused ? " | REPLAY (phone ignored)" : "");
     static const char *const NOTIFICATION_STATES[] = {"not paired", "discovering", "not shared", "ready"};
-    Serial.printf("buildings %s | stack spare: builder %u, notifications %u, touch %u | ",
+    Serial.printf("buildings %s | mid-frame lowest: free %u, block %u; low checks: free %d, block %d | "
+                  "stack spare: builder %u, notifications %u, touch %u | ",
                   board::ESP32Renderer::areBuildingsShown ? "on" : "off (RAM)",
+                  describeGuardBytes(guardReport.lowestFreeBytes), describeGuardBytes(guardReport.lowestLargestBlockBytes),
+                  guardReport.lowFreeChecks, guardReport.lowBlockChecks,
                   static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)),
                   static_cast<unsigned>(bleLink.phoneNotifications.calculateStackSpareBytes()),
                   static_cast<unsigned>(touchInput.calculateStackSpareBytes()));
@@ -420,9 +502,12 @@ void reportOnSerial() {
                   NOTIFICATION_STATES[static_cast<int>(bleLink.phoneNotifications.state.load())],
                   bleLink.phoneNotifications.eventCount.load(), bleLink.phoneNotifications.requestedCount.load(), bleLink.phoneNotifications.receivedCount.load(),
                   bleLink.phoneNotifications.droppedCount.load());
+    sendBoardLog(framesPerSecond, static_cast<unsigned long>(builtFrames > 0 ? builderStats.buildMillisTotal / builtFrames : 0),
+                 static_cast<unsigned long>(drawnFrames > 0 ? drawMillis / drawnFrames : 0));
     builderStats.builtFrameCount = 0;
     builderStats.buildMillisTotal = 0;
     builderStats.lastReportAtMillis = nowMillis;
+    guardReport = GuardReport{};
 }
 
 void frameBuilderTask(void *) {
@@ -524,7 +609,8 @@ void drawFrame(const board::DrawList &commands) {
 // shows a made-up phone notification; "G <t|d|u|s> <x0> <y0> <x1> <y1>" is a tap, swipe down, swipe up or swipe sideways.
 // "K r|a|m <uid> <caller>" fakes a ringing, answered or missed call (upper case: a WhatsApp one), "K e <uid>" ends it.
 // "M <entity> <attribute> <value>" fakes an AMS attribute update; "U <hex>" and "F <hex>" are a board-control message
-// and a firmware chunk, queued as if the phone had written them (tools/update_firmware_serial.py).
+// and a firmware chunk, queued as if the phone had written them (tools/update_firmware_serial.py). "W" resets the display
+// panel by software, as a power dip does (it turns white), to check that it comes back on its own.
 void receiveSerialCommands() {
     static String commandLine;
     while (Serial.available() > 0) {
@@ -534,7 +620,12 @@ void receiveSerialCommands() {
             continue;
         }
         commandLine.trim();
-        if (commandLine == "S") {
+        if (commandLine == "W") {
+            display.waitDMA();
+            display.startWrite();
+            display.writeCommand(0x01);
+            display.endWrite();
+        } else if (commandLine == "S") {
             isScreenshotRequested = true;
         } else if (commandLine == "R") {
             bleLink.isPhoneInputPaused = true;
@@ -675,16 +766,29 @@ void setup() {
     String firmwareMd5 = ESP.getSketchMD5();
     std::vector<uint8_t> boardInfo{board::BoardControl::BOARD_INFO};
     boardInfo.insert(boardInfo.end(), firmwareMd5.c_str(), firmwareMd5.c_str() + firmwareMd5.length());
+    boardInfo.insert(boardInfo.end(), BUILD_TAG, BUILD_TAG + std::strlen(BUILD_TAG));
     bleLink.publishBoardInfo(boardInfo);
     const esp_partition_t *runningPartition = esp_ota_get_running_partition();
     esp_ota_img_states_t imageState = ESP_OTA_IMG_UNDEFINED;
     esp_ota_get_state_partition(runningPartition, &imageState);
-    Serial.printf("firmware: running from %s (state %d), md5 %s, %u bytes\n", runningPartition->label,
-                  static_cast<int>(imageState), firmwareMd5.c_str(), static_cast<unsigned>(ESP.getSketchSize()));
+    Serial.printf("firmware %s: running from %s (state %d), md5 %s, %u bytes, last reset: %s\n", BUILD_TAG,
+                  runningPartition->label, static_cast<int>(imageState), firmwareMd5.c_str(),
+                  static_cast<unsigned>(ESP.getSketchSize()), describeResetReason());
     isReady = true;
     Serial.printf("NavFirmware ready: store budget %d KB, heap %lu, max block %lu\n",
                   sectionStorage.calculateBudgetBytes() / 1024, static_cast<unsigned long>(ESP.getFreeHeap()),
                   static_cast<unsigned long>(ESP.getMaxAllocHeap()));
+}
+
+// See NavDisplay::resendPanelSetup: brings back a panel that went white, within this long, without a power cycle.
+constexpr uint32_t PANEL_SETUP_RESEND_MILLIS = 2000;
+
+void resendPanelSetupWhenDue() {
+    static uint32_t lastResentAtMillis = 0;
+    if (millis() - lastResentAtMillis < PANEL_SETUP_RESEND_MILLIS) return;
+    lastResentAtMillis = millis();
+    display.waitDMA();
+    display.resendPanelSetup();
 }
 
 void loop() {
@@ -694,6 +798,7 @@ void loop() {
     }
     receiveSerialCommands();
     updateBacklight();
+    resendPanelSetupWhenDue();
     static board::DrawList drawingCommands;
     if (takeReadyFrame(drawingCommands)) {
         drawFrame(drawingCommands);

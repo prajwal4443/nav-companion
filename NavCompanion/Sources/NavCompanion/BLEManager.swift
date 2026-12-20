@@ -45,6 +45,10 @@ final class BLEManager: NSObject {
     private(set) var maxWithoutResponseLength: Int?
     private(set) var lastWriteType: String?
     private(set) var droppedPacketCount = 0
+    /// The newest navigation packet that found iOS's send buffer full. It goes out first when there is room again,
+    /// ahead of map and firmware chunks: dropping it instead starved the board of packets for a whole map transfer
+    /// (48 s), and the board fell back to its home screen. A newer packet replaces a waiting one.
+    @ObservationIgnored private var waitingPacket: Data?
     private(set) var lastError: String?
     /// Latest map status the board notified (nil until it sends one, and after a disconnect).
     private(set) var latestStatus: ESP32Status?
@@ -82,6 +86,8 @@ final class BLEManager: NSObject {
     @ObservationIgnored private var boardRecentPlaces: [RecentPlace] = []
     /// MD5 of the firmware the connected board runs (nil before it is read, or on firmware without the control channel).
     private(set) var boardFirmwareMD5: String?
+    /// The connected board's build tag, e.g. "0.5 (618b532, 2026-12-20)" (nil before it is read, or on older firmware).
+    private(set) var boardBuildTag: String?
 
     private var centralManager: CBCentralManager?
     private var targetPeripheral: CBPeripheral?
@@ -118,7 +124,8 @@ final class BLEManager: NSObject {
         let writeType: CBCharacteristicWriteType
         if characteristic.properties.contains(.writeWithoutResponse), packet.count <= withoutResponseLimit {
             guard peripheral.canSendWriteWithoutResponse else {
-                droppedPacketCount += 1
+                if waitingPacket != nil { droppedPacketCount += 1 }
+                waitingPacket = packet
                 return
             }
             writeType = .withoutResponse
@@ -143,16 +150,17 @@ final class BLEManager: NSObject {
         linkState == .ready && mapChunkCharacteristic != nil
     }
 
-    /// True when a map chunk written now would be accepted by iOS rather than dropped.
+    /// True when a map chunk written now would be accepted by iOS rather than dropped, and no navigation packet is
+    /// waiting to go first.
     var isReadyForMapChunk: Bool {
-        isMapChannelReady && targetPeripheral?.canSendWriteWithoutResponse == true
+        isMapChannelReady && waitingPacket == nil && targetPeripheral?.canSendWriteWithoutResponse == true
     }
 
     /// Writes one map chunk without response. Returns false when it could not be sent right now
     /// (not connected, no map channel, or the radio's send buffer is full); the transfer re-sends later.
     func sendMapChunk(_ chunk: Data) -> Bool {
         guard isMapChannelReady, let peripheral = targetPeripheral, let characteristic = mapChunkCharacteristic,
-              peripheral.canSendWriteWithoutResponse else { return false }
+              waitingPacket == nil, peripheral.canSendWriteWithoutResponse else { return false }
         let withoutResponseLimit = peripheral.maximumWriteValueLength(for: .withoutResponse)
         guard chunk.count <= withoutResponseLimit else {
             let since = smallWriteLimitSince ?? Date()
@@ -182,7 +190,8 @@ final class BLEManager: NSObject {
 
     /// True when a firmware chunk written now would be accepted by iOS rather than dropped.
     var isReadyForFirmwareChunk: Bool {
-        isControlChannelReady && firmwareDataCharacteristic != nil && targetPeripheral?.canSendWriteWithoutResponse == true
+        isControlChannelReady && firmwareDataCharacteristic != nil && waitingPacket == nil
+            && targetPeripheral?.canSendWriteWithoutResponse == true
     }
 
     /// Writes one firmware chunk without response; false when iOS has no room right now (sent again later).
@@ -321,11 +330,18 @@ final class BLEManager: NSObject {
         return Array(boardText.utf8)
     }
 
-    /// BOARD_INFO (its firmware's MD5), RECENT_PLACE_CHOSEN or FIRMWARE_STATUS, told apart by the first byte.
+    /// BOARD_INFO (its firmware's MD5 and build tag), BOARD_LOG, RECENT_PLACE_CHOSEN or FIRMWARE_STATUS, told apart
+    /// by the first byte.
     private func receiveControlMessage(_ message: Data) {
         let bytes = [UInt8](message)
-        if bytes.first == BoardControl.boardInfo {
-            boardFirmwareMD5 = String(decoding: bytes.dropFirst(), as: UTF8.self)
+        if bytes.first == BoardControl.boardLog {
+            RideLog.record("board", String(decoding: bytes.dropFirst(), as: UTF8.self))
+        } else if bytes.first == BoardControl.boardInfo {
+            let md5Length = 32
+            boardFirmwareMD5 = String(decoding: bytes.dropFirst().prefix(md5Length), as: UTF8.self)
+            let tag = String(decoding: bytes.dropFirst(1 + md5Length), as: UTF8.self)
+            boardBuildTag = tag.isEmpty ? nil : tag
+            RideLog.record("link", "board firmware \(boardBuildTag ?? "before 0.5"), md5 \(boardFirmwareMD5 ?? "?")")
         } else if bytes.first == BoardControl.recentPlaceChosen {
             // The index is into the list the board was sent last, which is this one (the board gets every change).
             guard bytes.count == 2, boardRecentPlaces.indices.contains(Int(bytes[1])) else {
@@ -348,12 +364,14 @@ final class BLEManager: NSObject {
 
     private func forgetCharacteristics() {
         smallWriteLimitSince = nil
+        waitingPacket = nil
         writeCharacteristic = nil
         mapChunkCharacteristic = nil
         notificationAppsCharacteristic = nil
         controlCharacteristic = nil
         firmwareDataCharacteristic = nil
         boardFirmwareMD5 = nil
+        boardBuildTag = nil
         hasNotificationAppsChannel = false
         latestStatus = nil
     }
@@ -416,6 +434,7 @@ final class BLEManager: NSObject {
 
     private func handleDisconnect(_ peripheral: CBPeripheral, error: Error?) {
         forgetCharacteristics()
+        RideLog.record("link", "disconnected: \(error?.localizedDescription ?? "no error")")
         guard peripheral.identifier == targetPeripheral?.identifier else { return }
         if let error {
             lastError = "Disconnected: \(error.localizedDescription)"
@@ -507,6 +526,8 @@ extension BLEManager: @preconcurrency CBCentralManagerDelegate {
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         let state = central.state
+        let stateNames: [CBManagerState: String] = [.poweredOn: "on", .poweredOff: "off", .unauthorized: "not allowed", .resetting: "resetting"]
+        RideLog.record("link", "Bluetooth \(stateNames[state] ?? "state \(state.rawValue)")")
         handleStateChange(state)
     }
 
@@ -521,6 +542,7 @@ extension BLEManager: @preconcurrency CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        RideLog.record("link", "connected to \(peripheral.name ?? "board")")
         peripheralName = peripheral.name
         linkState = .discovering
         peripheral.discoverServices([Self.serviceUUID])
@@ -528,6 +550,7 @@ extension BLEManager: @preconcurrency CBCentralManagerDelegate {
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
         let message = error?.localizedDescription ?? "unknown error"
+        RideLog.record("link", "connect failed: \(message)")
         lastError = "Connect failed: \(message)"
         targetPeripheral = nil
         startScanning()
@@ -564,6 +587,10 @@ extension BLEManager: @preconcurrency CBPeripheralDelegate {
     }
 
     func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        if let packet = waitingPacket {
+            waitingPacket = nil
+            sendPacket(packet)
+        }
         onReadyForMapChunk?()
         onReadyForFirmwareChunk?()
     }

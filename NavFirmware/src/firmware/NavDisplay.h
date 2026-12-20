@@ -9,8 +9,28 @@
 // sparkles on every redraw; the slower push still finishes inside the frame build, so the frame rate is unchanged.
 constexpr uint32_t DISPLAY_SPI_WRITE_HZ = 26666667;
 
+// The ILI9341 driver, able to send its setup list again without the reset pin. Waits in the list are cut to
+// `maxWaitMillis`: the full ones (220 ms) are for a cold start, 5 ms is what the panel needs after leaving sleep
+// before the next command.
+class ResendablePanel : public lgfx::Panel_ILI9341 {
+public:
+    void resendSetup(uint32_t maxWaitMillis) {
+        const uint8_t *commands = getInitCommands(0);
+        for (;;) {
+            uint8_t command = *commands++;
+            uint8_t argumentCount = *commands++;
+            if (command == 0xFF && argumentCount == 0xFF) break;
+            writeCommand(command, 1);
+            bool hasWait = (argumentCount & CMD_INIT_DELAY) != 0;
+            argumentCount &= ~CMD_INIT_DELAY;
+            for (; argumentCount > 0; argumentCount--) writeData(*commands++, 1);
+            if (hasWait) delay(std::min<uint32_t>(*commands++, maxWaitMillis));
+        }
+    }
+};
+
 class NavDisplay : public lgfx::LGFX_Device {
-    lgfx::Panel_ILI9341 panel;
+    ResendablePanel panel;
     lgfx::Bus_SPI displayBus;
     lgfx::Light_PWM backlight;
 
@@ -48,5 +68,18 @@ public:
         panel.setLight(&backlight);
 
         setPanel(&panel);
+    }
+
+    // Sends the panel its setup again (init's list, then colour format and orientation). A working panel shows no
+    // change; one that reset itself (a power dip or a glitch on the long wires) shows plain white and ignores pixels
+    // until it gets this. The panel cannot be read back on this wiring (its data-out reads 0), so the firmware calls
+    // this every few seconds rather than on a detected fault. Not during a DMA push.
+    void resendPanelSetup() {
+        constexpr uint32_t MAX_WAIT_MILLIS = 5;
+        startWrite();
+        panel.resendSetup(MAX_WAIT_MILLIS);
+        endWrite();
+        // A reset panel is back in 18-bit colour and default orientation; this sends both again.
+        setRotation(getRotation());
     }
 };

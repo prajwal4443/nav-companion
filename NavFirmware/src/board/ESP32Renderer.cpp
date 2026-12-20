@@ -1092,7 +1092,7 @@ void appendEtaPhoneStatus(DrawList &commands, const PhoneStatus &status, const D
     }
 }
 
-DrawList buildEtaBar(const NavFrame &frame, const DisplayProfile &profile) {
+DrawList buildEtaBar(const NavFrame &frame, bool uses24HourClock, const DisplayProfile &profile) {
     int scale = profile.scale;
     int barTop = profile.calculateMapBottom();
     int barHeight = profile.height - barTop;
@@ -1100,7 +1100,10 @@ DrawList buildEtaBar(const NavFrame &frame, const DisplayProfile &profile) {
     commands.push_back(makeFillRect(0, barTop, profile.width, barHeight, ESP32Palette::BLACK, 0));
     int centerX = profile.width / 2;
     if (!frame.remainingSeconds) {
-        commands.push_back(makeText(frame.time, {centerX, barTop + barHeight / 2}, 12 * scale, ESP32Palette::WHITE, 0));
+        // The packet's "HH:mm" clock, in the phone's 12/24-hour style (no time left = arriving now).
+        std::string clockText = calculateArrivalTime(frame.time, 0, uses24HourClock);
+        commands.push_back(makeText(clockText.empty() ? frame.time : clockText, {centerX, barTop + barHeight / 2},
+                                    12 * scale, ESP32Palette::WHITE, 0));
         return commands;
     }
     int remainingSeconds = *frame.remainingSeconds;
@@ -1108,7 +1111,7 @@ DrawList buildEtaBar(const NavFrame &frame, const DisplayProfile &profile) {
                                 ESP32Palette::ETA_GREEN, 0));
     std::string details;
     if (frame.remainingMeters) details = formatDistance(*frame.remainingMeters);
-    std::string arrival = calculateArrivalTime(frame.time, remainingSeconds);
+    std::string arrival = calculateArrivalTime(frame.time, remainingSeconds, uses24HourClock);
     if (!arrival.empty()) details = details.empty() ? arrival : details + " - " + arrival;
     commands.push_back(makeText(details, {centerX, barTop + 16 * scale}, 8 * scale, ESP32Palette::GREY, 0));
     return commands;
@@ -1192,7 +1195,19 @@ std::string formatDuration(int seconds) {
     return std::to_string(totalMinutes / 60) + " hr " + std::to_string(minutes) + " min";
 }
 
-std::string calculateArrivalTime(const std::string &clock, int remainingSeconds) {
+// "13:05" (24-hour) or "1:05" (12-hour, no AM/PM); empty when there is no time (hour -1).
+std::string formatClock(int hour, int minute, bool uses24HourClock) {
+    if (hour < 0) return std::string();
+    char clockText[24];
+    if (uses24HourClock) {
+        std::snprintf(clockText, sizeof(clockText), "%02d:%02d", hour, minute);
+    } else {
+        std::snprintf(clockText, sizeof(clockText), "%d:%02d", hour % 12 == 0 ? 12 : hour % 12, minute);
+    }
+    return clockText;
+}
+
+std::string calculateArrivalTime(const std::string &clock, int remainingSeconds, bool uses24HourClock) {
     // Swift's split drops empty pieces; compactMap drops non-numbers.
     std::vector<int> clockParts;
     size_t partStart = 0;
@@ -1207,9 +1222,7 @@ std::string calculateArrivalTime(const std::string &clock, int remainingSeconds)
     }
     if (clockParts.size() != 2) return "";
     int arrivalMinutes = (clockParts[0] * 60 + clockParts[1] + (remainingSeconds + 30) / 60) % (24 * 60);
-    char formatted[24];
-    std::snprintf(formatted, sizeof(formatted), "%02d:%02d", arrivalMinutes / 60, arrivalMinutes % 60);
-    return formatted;
+    return formatClock(arrivalMinutes / 60, arrivalMinutes % 60, uses24HourClock);
 }
 
 // Greedy word wrap into at most `maxLines` lines of `maxCharacters`; a word longer than a line is cut, and text that
@@ -1265,18 +1278,6 @@ int calculateVisibleListRows(const DisplayProfile &profile) {
     return (profile.height / profile.scale - LIST_HEADER_HEIGHT - LIST_FOOTER_HEIGHT) / LIST_ROW_HEIGHT;
 }
 
-// "12:05" or "12:05 PM"; empty when iOS sent no date (hour -1).
-std::string formatClock(int hour, int minute, bool uses24HourClock) {
-    if (hour < 0) return std::string();
-    char clockText[24];
-    if (uses24HourClock) {
-        std::snprintf(clockText, sizeof(clockText), "%02d:%02d", hour, minute);
-    } else {
-        std::snprintf(clockText, sizeof(clockText), "%d:%02d %s", hour % 12 == 0 ? 12 : hour % 12, minute,
-                      hour < 12 ? "AM" : "PM");
-    }
-    return clockText;
-}
 
 // "App - 12:05" (or "App - 12:05 PM"; just the app when iOS sent no date).
 std::string formatNotificationSource(const PhoneNotification &notification, bool uses24HourClock) {
@@ -1757,21 +1758,12 @@ DrawList buildHomeScreen(const ESP32Core &core, double nowSeconds, const Display
                                     {centerX, clockY + 24 * scale}, 6 * scale,
                                     ESP32Palette::GREY, 0));
     } else {
-        int hour = localTime->hour;
-        std::string suffix;
-        if (!core.uses24HourClock()) {
-            suffix = hour < 12 ? "AM" : "PM";
-            hour = hour % 12 == 0 ? 12 : hour % 12;
-        }
-        char clockText[8];
-        std::snprintf(clockText, sizeof(clockText), core.uses24HourClock() ? "%02d:%02d" : "%d:%02d", hour,
-                      localTime->minute);
+        std::string clockText = formatClock(localTime->hour, localTime->minute, core.uses24HourClock());
         commands.push_back(makeText(clockText, {centerX, clockY}, clockSize, ESP32Palette::WHITE, 0));
         char dateText[24];
         std::snprintf(dateText, sizeof(dateText), "%s, %d %s", WEEKDAY_NAMES[localTime->weekday], localTime->day,
                       MONTH_NAMES[localTime->month]);
-        std::string dateLine = suffix.empty() ? std::string(dateText) : suffix + "  " + dateText;
-        commands.push_back(makeText(dateLine, {centerX, clockY + 24 * scale}, 8 * scale, ESP32Palette::WHITE, 0));
+        commands.push_back(makeText(dateText, {centerX, clockY + 24 * scale}, 8 * scale, ESP32Palette::WHITE, 0));
     }
     if (core.phoneStatus) appendCommands(commands, buildPhoneStatusRow(*core.phoneStatus, profile));
     if (core.mediaPlayer.hasTrack()) appendCommands(commands, buildMediaCard(core.mediaPlayer, nowSeconds, profile));
@@ -1865,7 +1857,7 @@ DrawList buildDrawList(ESP32Core &core, double nowSeconds, const DisplayProfile 
     appendCommands(commands, buildRiderPuck(profile));
     appendCommands(commands, buildSpeedBubble(frame, profile));
     appendCommands(commands, buildBanner(frame, profile));
-    appendCommands(commands, buildEtaBar(frame, profile));
+    appendCommands(commands, buildEtaBar(frame, core.uses24HourClock(), profile));
     if (core.phoneStatus) appendEtaPhoneStatus(commands, *core.phoneStatus, profile);
     appendNotificationBanner(commands, core, nowSeconds, profile);
     return commands;

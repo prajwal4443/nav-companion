@@ -65,6 +65,11 @@ struct ContentView: View {
         .onChange(of: session.boardTrip?.id) {
             showBoardTrip()
         }
+        .onChange(of: session.latestReroute?.id) {
+            guard let reroute = session.latestReroute else { return }
+            routes = [reroute.route]
+            selectedRouteIndex = 0
+        }
         .onChange(of: scenePhase) {
             // GPS runs in the background only during navigation; otherwise it stops when the app is not visible.
             switch scenePhase {
