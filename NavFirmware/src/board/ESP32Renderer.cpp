@@ -67,6 +67,7 @@ namespace ESP32Renderer {
 
 BuildReport lastBuildReport;
 bool (*isMemoryLow)() = nullptr;
+void (*markBuildStage)(BuildStage) = nullptr;
 bool areBuildingsShown = true;
 
 namespace {
@@ -78,6 +79,10 @@ bool checkMemoryRunningLow() {
     return true;
 }
 
+void enterBuildStage(BuildStage stage) {
+    if (markBuildStage != nullptr) markBuildStage(stage);
+}
+
 long readSteadyMicros() {
     return static_cast<long>(std::chrono::duration_cast<std::chrono::microseconds>(
                                  std::chrono::steady_clock::now().time_since_epoch())
@@ -87,6 +92,8 @@ long readSteadyMicros() {
 // Map scale: this much road ahead fits between the rider and the top of the map (≈ 2 m per pixel on the 1.8").
 constexpr double METERS_AHEAD = 150.0;
 constexpr int MAX_ROAD_LABELS = 3;
+// How many buildings of a run are added between two RAM checks (each check walks the heap).
+constexpr int BUILDINGS_PER_MEMORY_CHECK = 8;
 constexpr int MAX_POI_LABELS = 2;
 constexpr int MAX_AREA_LABELS = 1;
 // Place and area names are kept to 14 characters; street names may span the map's width.
@@ -818,6 +825,7 @@ DrawList buildMapLayer(MapSectionStore &store, const RiderPose &pose, const Disp
     const SectionHeader *riderHeader = store.lookupHeader(pose.sectionIndex);
     if (riderHeader == nullptr) return {};
     SectionHeader riderSection = *riderHeader;
+    enterBuildStage(BuildStage::READING);
     int scale = profile.scale;
     Viewport viewport(profile, pose.headingDegrees * GeoMath::MATH_PI / 180,
                       (profile.calculateRiderPixel().y - profile.calculateMapTop() - 4 * scale) / METERS_AHEAD);
@@ -853,6 +861,8 @@ DrawList buildMapLayer(MapSectionStore &store, const RiderPose &pose, const Disp
             if (checkMemoryRunningLow()) break;
             reader.seek(block.startPosition);
             for (int featureIndex = 0; featureIndex < block.featureCount; featureIndex++) {
+                // Checked within the run too: a dense run of 32 buildings overshot the limit by over 10 KB.
+                if (featureIndex % BUILDINGS_PER_MEMORY_CHECK == BUILDINGS_PER_MEMORY_CHECK - 1 && checkMemoryRunningLow()) break;
                 reader.readBuilding(localPoints);
                 if (localPoints.empty()) continue;
                 MetersOffset firstOffset = visible.calculateRiderRelative(localPoints.front());
@@ -933,9 +943,11 @@ DrawList buildMapLayer(MapSectionStore &store, const RiderPose &pose, const Disp
         }
     }
     long labelsStartedAtMicros = readSteadyMicros();
+    enterBuildStage(BuildStage::LABELS);
     DrawList labelCommands = buildLabels(labelCandidates, routePieces, viewport);
     lastBuildReport.sectionMicros = labelsStartedAtMicros - startedAtMicros;
     lastBuildReport.labelMicros = readSteadyMicros() - labelsStartedAtMicros;
+    enterBuildStage(BuildStage::ASSEMBLING);
     // Far buildings first, so a nearer building's roof covers what it hides behind it.
     std::sort(buildingShapes.begin(), buildingShapes.end(), [](const BuildingShape &left, const BuildingShape &right) {
         return left.squaredDistanceFromCamera > right.squaredDistanceFromCamera;
@@ -957,6 +969,7 @@ DrawList buildMapLayer(MapSectionStore &store, const RiderPose &pose, const Disp
     appendCommands(commands, std::move(routeCasingCommands));
     appendCommands(commands, std::move(routeCommands));
     appendCommands(commands, std::move(labelCommands));
+    enterBuildStage(BuildStage::FINISHING);
     return commands;
 }
 

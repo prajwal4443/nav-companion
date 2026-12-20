@@ -376,6 +376,25 @@ struct GuardReport {
 };
 GuardReport guardReport;
 
+// Lowest free RAM (all tasks) inside each stage of a map frame since the last report (BuildStage order), from the
+// heap's own low-water mark, so it also catches allocations between the guard's checks.
+size_t stageLowestFreeBytes[board::ESP32Renderer::BUILD_STAGE_COUNT] = {SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX};
+int activeBuildStage = -1;
+
+void finishBuildStage() {
+    if (activeBuildStage < 0) return;
+    size_t lowestFreeBytes = heap_caps_get_minimum_free_size(MALLOC_CAP_DEFAULT);
+    heap_caps_monitor_local_minimum_free_size_stop();
+    stageLowestFreeBytes[activeBuildStage] = std::min(stageLowestFreeBytes[activeBuildStage], lowestFreeBytes);
+    activeBuildStage = -1;
+}
+
+void markBuildStage(board::ESP32Renderer::BuildStage stage) {
+    finishBuildStage();
+    heap_caps_monitor_local_minimum_free_size_start();
+    activeBuildStage = static_cast<int>(stage);
+}
+
 bool isHeapNearlyExhausted() {
     size_t freeBytes = ESP.getFreeHeap();
     size_t largestBlockBytes = ESP.getMaxAllocHeap();
@@ -428,7 +447,7 @@ unsigned describeGuardBytes(size_t bytes) { return bytes == SIZE_MAX ? 0 : stati
 // The BOARD_LOG line (see BoardControl::BOARD_LOG), from the same numbers as the serial report.
 void sendBoardLog(int framesPerSecond, unsigned long buildMillis, unsigned long drawMillis) {
     if (bleLink.connectedCount == 0) return;
-    char line[384];
+    char line[448];
     int length = std::snprintf(
         line, sizeof line,
         "up=%lu reset=%s nav=%d mode=%s fps=%d build=%lu draw=%lu cmds=%u heap=%lu minheap=%lu block=%lu trimmed=%d bldg=%d "
@@ -484,6 +503,10 @@ void reportOnSerial() {
         static_cast<unsigned>(largestFailedAllocationBytes),
         bleLink.isPhoneInputPaused ? " | REPLAY (phone ignored)" : "");
     static const char *const NOTIFICATION_STATES[] = {"not paired", "discovering", "not shared", "ready"};
+    Serial.printf("frame lowest free: reading %u, labels %u, assembling %u, finishing %u | ",
+                  describeGuardBytes(stageLowestFreeBytes[0]), describeGuardBytes(stageLowestFreeBytes[1]),
+                  describeGuardBytes(stageLowestFreeBytes[2]), describeGuardBytes(stageLowestFreeBytes[3]));
+    std::fill(std::begin(stageLowestFreeBytes), std::end(stageLowestFreeBytes), SIZE_MAX);
     Serial.printf("buildings %s | mid-frame lowest: free %u, block %u; low checks: free %d, block %d | "
                   "stack spare: builder %u, notifications %u, touch %u | ",
                   board::ESP32Renderer::areBuildingsShown ? "on" : "off (RAM)",
@@ -525,13 +548,15 @@ void frameBuilderTask(void *) {
             board::ESP32Renderer::areBuildingsShown = static_cast<int32_t>(startedAtMillis - buildingsOffUntilMillis) >= 0;
             try {
                 commands = board::ESP32Renderer::buildDrawList(*core, readClockSeconds(), board::DisplayProfile::ILI9341_2_8);
+                finishBuildStage();
                 builderStats.buildMillisTotal += millis() - startedAtMillis;
                 builderStats.builtFrameCount++;
                 builderStats.lastCommandCount = commands.size();
                 if (board::ESP32Renderer::lastBuildReport.wasTrimmed) {
                     builderStats.trimmedFrameCount++;
                     // Trimmed again within one off-period of the buildings coming back: keep them off longer.
-                    bool isSoonAfterReturn = static_cast<int32_t>(millis() - buildingsOffUntilMillis) < static_cast<int32_t>(buildingsOffMillis);
+                    bool isSoonAfterReturn = buildingsOffUntilMillis != 0 &&
+                                             static_cast<int32_t>(millis() - buildingsOffUntilMillis) < static_cast<int32_t>(buildingsOffMillis);
                     buildingsOffMillis = isSoonAfterReturn && board::ESP32Renderer::areBuildingsShown
                                              ? std::min(buildingsOffMillis * 2, BUILDINGS_OFF_CAP_MILLIS)
                                              : BUILDINGS_OFF_FIRST_MILLIS;
@@ -540,6 +565,7 @@ void frameBuilderTask(void *) {
                 handOffFrame(commands);
                 if (lowMemoryFreeBytes > LOW_MEMORY_FREE_BYTES) lowMemoryFreeBytes -= LOW_MEMORY_EASE_STEP_BYTES;
             } catch (const std::bad_alloc &) {
+                finishBuildStage();
                 commands = {};
                 buildOutOfMemoryCount++;
                 lowMemoryFreeBytes = std::min(lowMemoryFreeBytes + LOW_MEMORY_RAISE_STEP_BYTES, LOW_MEMORY_FREE_BYTES_CAP);
@@ -753,6 +779,7 @@ void setup() {
         return;
     }
     board::ESP32Renderer::isMemoryLow = isHeapNearlyExhausted;
+    board::ESP32Renderer::markBuildStage = markBuildStage;
     heap_caps_register_failed_alloc_callback(recordFailedAllocation);
     handoffMutex = xSemaphoreCreateMutex();
     if (handoffMutex == nullptr ||
@@ -802,6 +829,10 @@ void loop() {
     static board::DrawList drawingCommands;
     if (takeReadyFrame(drawingCommands)) {
         drawFrame(drawingCommands);
+        // Freed now, not at the next frame: the frame being built needs most RAM at its end (names, assembling),
+        // after this draw is done, and a dense list held here (~90 bytes a command, 34 KB at 369) took a frame down to
+        // 3.5 KB free.
+        drawingCommands = board::DrawList();
     } else {
         delay(1);
     }

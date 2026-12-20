@@ -117,6 +117,13 @@ extern BuildReport lastBuildReport;
 // dense map costs some buildings instead of a failed allocation, which on the ESP32 can abort before it is caught.
 // Null (the default, and on the PC) means never low.
 extern bool (*isMemoryLow)();
+
+// The parts of building a map frame, in order: reading the visible sections (buildings, roads, name candidates),
+// placing names, assembling the draw list, and the rest of the frame (banner, ETA bar, overlays).
+enum class BuildStage : uint8_t { READING, LABELS, ASSEMBLING, FINISHING };
+constexpr int BUILD_STAGE_COUNT = 4;
+// Set by the firmware: called as a map frame enters each stage, for its RAM readings. Null on the PC.
+extern void (*markBuildStage)(BuildStage);
 // Set by the firmware: false leaves the 3D buildings out of every frame. When RAM keeps running short, a map without
 // buildings every frame is steadier than one whose buildings and roads come and go from frame to frame.
 extern bool areBuildingsShown;
